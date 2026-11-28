@@ -29,7 +29,6 @@ using Dates
 #
 # [grid]
 # sif_743 = "PRODUCT/SIF_743"
-# sif_735 = "PRODUCT/SIF_735"
 #
 # [filter]
 # "PRODUCT/SUPPORT_DATA/GEOLOCATIONS/solar_zenith_angle" = "< 80"
@@ -39,7 +38,7 @@ config = load_config(joinpath(pkgdir(SatelliteGridding), "examples", "tropomi_si
 
 # The `config` object contains:
 # - `basic`: Coordinate variable paths (lat, lon, and corner bounds)
-# - `grid_vars`: Variables to be gridded (e.g., SIF at 743nm and 735nm)
+# - `grid_vars`: Variables to be gridded (e.g., SIF at 743 nm and its daylength-corrected version)
 # - `filters`: Quality filter rules (here: solar zenith angle < 80°)
 # - `file_pattern`: Glob pattern with date placeholders
 # - `folder`: Root data directory
@@ -134,7 +133,7 @@ time_spec = TimeSpec(
 # - `lat`, `lon`: Grid cell center coordinates
 # - `time`: Time step dates
 # - `n`: Number of observations per cell
-# - One variable per entry in `[grid]` (e.g., `sif_743`, `sif_735`)
+# - One variable per entry in `[grid]` (e.g., `sif_743`, `sif_743_corr`)
 # - Optional `_std` suffix variables if `compute_std=true`
 #
 # ```julia
