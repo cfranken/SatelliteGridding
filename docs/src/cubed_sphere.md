@@ -133,11 +133,21 @@ Panoply, xarray, and GCHP tooling:
 | Item | Details |
 |------|---------|
 | Dimensions | `Xdim = Ydim = Nc`, `nf = 6`, `XCdim = YCdim = Nc+1`, unlimited `time` |
-| Data variables | `(time, nf, Ydim, Xdim)`, with `coordinates = "lons lats"` and `grid_mapping = "cubed_sphere"` |
+| Data variables | `(time, nf, Ydim, Xdim)`, with `coordinates = "lons lats"`, `grid_mapping = "cubed_sphere"`, and `cell_measures = "area: cell_area"` |
 | Cell centers | 2D `lons(nf, Ydim, Xdim)`, `lats(...)` in degrees |
 | Cell corners | `corner_lons(nf, YCdim, XCdim)`, `corner_lats(...)` |
 | Fake 1D axes | `Xdim`/`Ydim` (degrees, GrADS compatibility); `nf = 1..6` |
 | Weights | `n(time, nf, Ydim, Xdim)` stores the sum of fractional footprint weights |
+| Cell area | Float64 `cell_area(nf, Ydim, Xdim)` in m², with CF `standard_name = "cell_area"` |
+
+NetCDF and Zarr use the same cell areas. Each area is the exact solid angle of a
+gnomonic cell multiplied by the square of the nominal spherical Earth radius
+of 6,371,000 m, shared with HEALPix. Areas are computed from Float64 grid edges
+for either geometry precision.
+
+Use `zarr_out` in Julia or `--zarrOut` on the CLI to write Zarr v2. The logical
+axis order matches NetCDF for the cube. Each science field uses the daily Zarr
+layout with its own `_n` counts and optional `_sem` standard errors.
 
 In xarray you can plot a face directly on its 2D coordinates:
 

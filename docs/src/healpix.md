@@ -171,7 +171,9 @@ all coarsening steps.
 
 The coarsener uses `satellitegridding_role` to identify weights and science
 fields and `satellitegridding_mean` and `satellitegridding_std` to link each
-mean and its deviation. These tags take precedence over `legacy_std`.
+mean and its deviation. For independent masks, `satellitegridding_weight`
+links each mean, deviation, and optional overlap statistic to its own weight
+sum. These tags take precedence over `legacy_std`.
 Untagged archives without `<name>` and `<name>_std` pairs coarsen as means.
 When a pair exists, the default `legacy_std=:error` stops before creating
 output because `<name>_std` could be an independent science field.
@@ -206,6 +208,13 @@ significant_digits_std = "none"
 fill_value = nan
 ```
 
+Use the same science variables and mask policy in both runs and omit
+`min_weight` when writing the fine archive. Coarsening rejects archives
+with an active weight threshold by default. Pass `allow_thresholded=true`
+to `coarsen_healpix` to accept that a positive child weight with a masked
+science value leaves its parent moment missing. The coarse archive omits
+the source threshold attribute.
+
 Coarsening preserves the moments of the archived sub-sample set up to
 Float64 summation and serialization roundoff, including with adaptive
 oversampling. To reproduce those moments by gridding directly at the parent
@@ -214,12 +223,13 @@ geometry precision, and time windows for the two runs. Adaptive oversampling
 can choose different sub-samples at each resolution. Quantization of nearly
 equal serialized child means can dominate a small parent standard deviation.
 Coarsening writes Float64 without decimal rounding and warns about Float32
-accumulation, Float32 storage, decimal rounding, and missing precision or
-rounding metadata.
+accumulation, Float32 storage, decimal rounding, opted-in weight-threshold
+masking, and missing precision or rounding metadata.
 
 ### Coarsened overlap statistics
 
-When present, `sum_w2` and `n_soundings` are summed across descendants and
+When present, `sum_w2` and `n_soundings` are summed across descendants for
+each linked weight group and
 marked with `coarsening_approximation`. A missing statistic in any observed
 child propagates to that parent statistic. For `L` total levels removed,
 compare with parent statistics for the same archived sub-samples. The summed

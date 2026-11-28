@@ -50,6 +50,9 @@ function _l2_payload_hash(path)
     payload = IOBuffer()
     Dataset(path) do ds
         for key in keys(ds)
+            # Cube area is new static geometry. Its values and metadata are
+            # tested separately so these goldens still cover the legacy payload.
+            key == "cell_area" && haskey(ds, "cubed_sphere") && continue
             print(payload, key)
             raw = ds[key].var
             _write_l2_hash_data!(payload, ndims(raw) == 0 ? raw[] : raw[ntuple(_ -> Colon(), ndims(raw))...])

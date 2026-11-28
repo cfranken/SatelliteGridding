@@ -1,4 +1,124 @@
 @testset "Filters" begin
+    @testset "Every comparison at its exact bounds" begin
+        S = SatelliteGridding
+        for (expr, expected) in (
+            ("< 1", (true, false, false)),
+            ("<= 1", (true, true, false)),
+            ("> 1", (false, false, true)),
+            (">= 1", (false, true, true)),
+            ("== 1", (false, true, false)),
+            (1, (false, true, false)),
+        )
+            rule = S._parse_filter_expr("qa", expr)
+            @test S._passes_quality_filter.((prevfloat(1.0), 1.0, nextfloat(1.0)), Ref(rule)) == expected
+            @test !S._passes_quality_filter(NaN, rule)
+            @test !S._passes_quality_filter(missing, rule)
+        end
+        for (left, right) in Iterators.product(("<", "<="), ("<", "<="))
+            rule = S._parse_filter_expr("qa", "0 $left x $right 2")
+            probes = (prevfloat(0.0), 0.0, 1.0, 2.0, nextfloat(2.0))
+            @test S._passes_quality_filter.(probes, Ref(rule)) == (false, left == "<=", true, right == "<=", false)
+            @test S._format_filter_rule(rule) == "qa: 0.0 $left x $right 2.0"
+        end
+    end
+
+    @testset "Decimal boundaries in storage precision" begin
+        S = SatelliteGridding
+        comparisons = (("<=", <=), (">=", >=), ("<", <), (">", >), ("==", ==))
+        mktempdir() do dir
+            file = joinpath(dir, "decimal.nc")
+            Dataset(file, "c") do ds
+                defDim(ds, "codes", 256)
+                defDim(ds, "probes", 3)
+                qa = defVar(ds, "qa", UInt8, ("codes",); attrib=["scale_factor" => 0.01f0])
+                qa.var[:] = UInt8.(0:255)
+                neg = defVar(ds, "negative", UInt8, ("codes",);
+                             attrib=["scale_factor" => -0.01f0, "add_offset" => 1f0])
+                neg.var[:] = UInt8.(0:255)
+                for value in (0.2f0, 0.7f0)
+                    defVar(ds, string(value), Float32, ("probes",)).var[:] =
+                        [prevfloat(value), value, nextfloat(value)]
+                end
+                large = defVar(ds, "large", Int32, ("probes",); attrib=["scale_factor" => 1f0])
+                large.var[:] = Int32[9_999_999, 10_000_000, 10_000_001]
+                constant = defVar(ds, "constant", UInt8, ("probes",);
+                                  attrib=["scale_factor" => 0f0, "add_offset" => 0.2f0])
+                constant.var[:] = UInt8[0, 1, 2]
+                defDim(ds, "offset_codes", 1001)
+                shifted = defVar(ds, "shifted", Int16, ("offset_codes",);
+                                 attrib=["scale_factor" => 0.01, "add_offset" => 100.0])
+                shifted.var[:] = Int16.(-500:500)
+                psurf = defVar(ds, "psurf", Int32, ("probes",); attrib=["scale_factor" => 0.01f0])
+                psurf.var[:] = Int32[10_132_499, 10_132_500, 10_132_501]
+                fine = defVar(ds, "fine", Int16, ("probes",);
+                              attrib=["scale_factor" => 0.001f0, "add_offset" => 900.1f0])
+                fine.var[:] = Int16[-1, 0, 1]
+                scaled_float = defVar(ds, "scaled_float", Float32, ("probes",);
+                                      attrib=["scale_factor" => 0.01f0])
+                scaled_float.var[:] = Float32[20.1f0, 20.2f0, 20.3f0]
+                for (name, scale, offset) in (("ppm", 1.0f6, nothing), ("f64scale", 0.01, nothing),
+                                              ("f32offset", nothing, 10.0f0))
+                    attrib = Pair{String,Any}[]
+                    scale === nothing || push!(attrib, "scale_factor" => scale)
+                    offset === nothing || push!(attrib, "add_offset" => offset)
+                    v = defVar(ds, name, Float32, ("probes",); attrib)
+                    v.var[:] = name == "ppm" ? Float32[0.0003f0, 0.0004f0, 0.0005f0] :
+                                               Float32[20.1f0, 20.2f0, 20.3f0]
+                end
+                column = defVar(ds, "column", Int16, ("probes",); attrib=["scale_factor" => 1.0f13])
+                column.var[:] = Int16[499, 500, 501]
+                big = defVar(ds, "big", Int32, ("probes",); attrib=["scale_factor" => 0.01f0])
+                big.var[:] = Int32[11_199_999, 11_200_000, 11_200_001]
+            end
+            Dataset(file) do ds
+                passed(name, expr) = S._read_numeric_array(
+                    ds[name], S._quality_decoder(S._parse_filter_expr(name, expr)))
+                for code in 0:255, (op, compare) in comparisons
+                    @test passed("qa", "$op $(code / 100)") == [compare(raw, code) for raw in 0:255]
+                end
+                for value in (0.2, 0.7), (op, compare) in comparisons
+                    @test passed(string(Float32(value)), "$op $value") == [compare(i, 0) for i in -1:1]
+                end
+                for (op, compare) in comparisons
+                    @test passed("negative", "$op 0.7") == [compare(30, raw) for raw in 0:255]
+                end
+                @test findall(passed("negative", "0.6 < x <= 0.7")) == collect(31:40)
+                @test passed("large", "< 10000000.25") == [true, true, false]
+                @test passed("large", "< 10000000.001") == [true, true, false]
+                @test all(passed("constant", "== 0.2"))
+                @test all(!, passed("qa", "== 0.705"))
+                @test findall(passed("qa", ">= 0.705")) == collect(72:256)  # codes 71..255
+                for k in (-500, -1, 1, 37, 500)
+                    b = 100 + k / 100
+                    @test findall(passed("shifted", "== $b")) == [k + 501]
+                    @test findall(passed("shifted", ">= $b")) == collect(k + 501:1001)
+                    @test findall(passed("shifted", "< $b")) == collect(1:k + 500)
+                end
+                @test passed("psurf", ">= 101325") == [false, true, true]
+                @test passed("psurf", "== 101325") == [false, true, false]
+                @test passed("psurf", "< 101325") == [true, false, false]
+                @test passed("fine", "== 900.1") == [false, true, false]
+                @test passed("scaled_float", "<= 0.202") == [true, true, false]
+                @test passed("scaled_float", "== 0.202") == [false, true, false]
+                for (name, b) in (("ppm", 400), ("f64scale", 0.202), ("f32offset", 30.2))
+                    @test passed(name, "== $b") == [false, true, false]
+                    @test passed(name, ">= $b") == [false, true, true]
+                    @test passed(name, "< $b") == [true, false, false]
+                end
+                @test passed("column", "== 5e15") == [false, true, false]
+                @test passed("column", "< 5e15") == [true, false, false]
+                @test passed("big", "== 112000") == [false, true, false]
+                @test passed("big", ">= 112000") == [false, true, true]
+            end
+        end
+        for expr in ("2 <= x <= 1", "1 <= x < 1", "1 < x <= 1", "1 < x < 1")
+            @test_throws ArgumentError S._parse_filter_expr("qa", expr)
+        end
+        @test S._passes_quality_filter(1.0, S._parse_filter_expr("qa", "1 <= x <= 1"))
+        @test_throws ArgumentError FilterRule("qa", :between, 1)
+        @test_throws ArgumentError FilterRule("qa", :ge, 1, 2)
+        @test_throws ArgumentError FilterRule("qa", :between, 2, 1)
+    end
 
     @testset "Missing rectangular footprint corner" begin
         gs = GridSpec(lat_min=0f0, lat_max=1f0, lon_min=0f0, lon_max=1f0, dlat=1f0, dlon=1f0)

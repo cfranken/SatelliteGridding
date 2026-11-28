@@ -426,7 +426,12 @@ end
                     Dataset(input) do ds
                         bounds = kind !== :default_centre_lon
                         path = bounds ? "lon_bounds" : "lon"
-                        @test isnan(SatelliteGridding._read_l2_geolocation(ds, path; bounds)[2, 1])
+                        longitude = SatelliteGridding._read_l2_geolocation(ds, path; bounds)[2, 1]
+                        if kind === :default_packed_lon
+                            @test longitude == Float64(invalid) * 0.01
+                        else
+                            @test isnan(longitude)
+                        end
                     end
                 end
                 grids = (HEALPixGridSpec(nside=8), CubedSphereGridSpec(Nc=8))
@@ -437,9 +442,17 @@ end
                 for spec in grids
                     grid_l2(config, spec, times; n_oversample=8, outfile=output, progress=false)
                     Dataset(output) do ds
-                        expected = kind === :polar_overshoot ? [10f0, 20f0, 30f0] : [10f0, 30f0]
-                        @test sum(ds["n"][:]) == length(expected)
-                        @test sort!(unique!(collect(skipmissing(ds["signal"][:])))) == expected
+                        weights = ds["n"][:]
+                        signal = ds["signal"][:]
+                        if kind === :default_packed_lon
+                            populated = weights .> 0
+                            @test sum(weights) == 3
+                            @test sum(weights[populated] .* signal[populated]) ≈ 60 rtol=1e-3
+                        else
+                            expected = kind === :polar_overshoot ? [10f0, 20f0, 30f0] : [10f0, 30f0]
+                            @test sum(weights) == length(expected)
+                            @test sort!(unique!(collect(skipmissing(signal)))) == expected
+                        end
                         conventions = spec isa HEALPixGridSpec ? "CF-1.13" :
                                       spec isa CubedSphereGridSpec ? "CF" : nothing
                         @test get(ds.attrib, "Conventions", nothing) == conventions

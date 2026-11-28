@@ -58,11 +58,12 @@ function main(argv=ARGS; default_progress=SatelliteGridding._default_progress())
         error("Unknown command: $command. Use 'l2', 'center', or 'coarsen'.")
     end
     config = load_config(args["config"])
+    input_source = args["file-list"] === nothing ? nothing : load_file_list(args["file-list"])
     grid_spec = args_to_grid_spec(args)
     time_spec = args_to_time_spec(args)
     run = (outfile=args["outFile"], keep_going=args["keepGoing"],
            progress=!args["noProgress"] && default_progress, verbose=!args["quiet"],
-           command=command_line)
+           command=command_line, input_source, variable_masks=args["variable-masks"])
 
     if command == "l2"
         geometry_precision = SatelliteGridding._cli_precision(args["geometry-precision"])
@@ -77,7 +78,8 @@ function main(argv=ARGS; default_progress=SatelliteGridding._default_progress())
         # init_zarr_store / write_zarr_day!. Only load it when a Zarr store is requested.
         if zarr_out !== nothing
             SatelliteGridding._validate_zarr_output(grid_spec,
-                SatelliteGridding._output_options(config.options))
+                SatelliteGridding._output_options(config.options),
+                SatelliteGridding._variable_masks(config.options, run.variable_masks))
             @eval using Zarr
         end
 

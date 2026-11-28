@@ -1,4 +1,85 @@
 @testset "NetCDF I/O" begin
+    @testset "Numeric storage fills precede CF packing" begin
+        S = SatelliteGridding
+        mktempdir() do dir
+            path = joinpath(dir, "fills.nc")
+            Dataset(path, "c"; format=:netcdf3_classic) do ds
+                defDim(ds, "x", 2)
+                defDim(ds, "y", 3)
+                dims = ("x", "y")
+                default = NCDatasets.fillvalue(Int16)
+                packed = defVar(ds, "packed", Int16, dims;
+                    attrib=["scale_factor" => 0.5f0, "add_offset" => 2f0,
+                            "missing_value" => Int16[-9, -8]])
+                packed.var[:, :] = reshape(Int16[2, default, -9, -8, 8, 10], 2, 3)
+                declared = defVar(ds, "declared", Int16, dims; fillvalue=Int16(-9))
+                declared.var[:, :] = reshape(Int16[2, default, -9, 4, 8, 10], 2, 3)
+                plain = defVar(ds, "plain", Float32, dims)
+                plain.var[1, 1] = 1f0 # leave the other values at the storage default
+            end
+            Dataset(path) do ds
+                @test !haskey(ds["packed"].attrib, "_FillValue")
+                @test isequal(S._read_l2_values(ds, "packed", Float32), Float32[3, Float32(NCDatasets.fillvalue(Int16)) * 0.5f0 + 2f0, NaN, NaN, 6, 7])
+                @test isequal(S._read_l2_values(ds, "declared", Float64),
+                              Float64[2, NCDatasets.fillvalue(Int16), NaN, 4, 8, 10])
+                @test isequal(S._read_l2_values(ds, "plain", Float32), Float32[1, NaN, NaN, NaN, NaN, NaN])
+                if S._system_netcdf_lib() !== nothing
+                    # Exercise fallback format detection even when the extension is .hdf.
+                    routed = cp(path, joinpath(dir, "routed.hdf"))
+                    fallback, _ = S._read_numeric_arrays_from_file(routed, ("packed", "declared", "plain"))
+                    for (name, data) in zip(("packed", "declared", "plain"), fallback)
+                        @test size(data) == (2, 3)
+                        @test isequal(data, S._read_numeric_array(ds, name))
+                    end
+                end
+            end
+        end
+    end
+
+    @testset "Fill mode, unsigned codes, integral packing and HDF4 SDS rules" begin
+        S = SatelliteGridding
+        mktempdir() do dir
+            path = joinpath(dir, "storage.nc")
+            Dataset(path, "c") do ds
+                defDim(ds, "x", 3)
+                for T in (UInt8, UInt16)
+                    defVar(ds, string(T), T, ("x",)).var[:] = T[0, 1, typemax(T)]
+                end
+                flags = defVar(ds, "flags", Int8, ("x",); fillvalue=Int8(-3),
+                    attrib=["_Unsigned" => "true", "missing_value" => Int8[-2], "scale_factor" => Int16(2)])
+                flags.var[:] = Int8[-1, -2, -3]
+                integral = defVar(ds, "integral", Int16, ("x",);
+                    attrib=["scale_factor" => Int16(20), "add_offset" => Int16(2000)])
+                integral.var[:] = Int16[20_000, -20_000, 100]
+                for T in (Float32, Float64)
+                    name = "nofill_" * string(T)
+                    v = defVar(ds, name, T, ("x",))
+                    NCDatasets.nc_def_var_fill(ds.ncid, v.var.varid, true, NCDatasets.fillvalue(T))
+                    v.var[:] = T[1, NCDatasets.fillvalue(T), 3]
+                    defVar(ds, "fill_" * string(T), T, ("x",)).var[1] = one(T)
+                end
+            end
+            names = ("UInt8", "UInt16", "flags", "integral",
+                     "nofill_Float32", "nofill_Float64", "fill_Float32", "fill_Float64")
+            expected = (UInt8[0, 1, 255], UInt16[0, 1, 65535],
+                        [510.0, NaN, NaN], [402_000.0, -398_000.0, 4000.0],
+                        Float32[1, NCDatasets.fillvalue(Float32), 3],
+                        Float64[1, NCDatasets.fillvalue(Float64), 3], [1, NaN, NaN], [1, NaN, NaN])
+            for input in (S._system_netcdf_lib() === nothing ? (path,) :
+                          (path, cp(path, joinpath(dir, "routed.hdf"))))
+                arrays, _ = S._read_numeric_arrays_from_file(input, names)
+                @test all(isequal.(arrays, expected))
+            end
+
+            # The format-specific SDS policy ignores implicit fill and legacy
+            # calibration, but still masks declared storage sentinels.
+            default_fill = NCDatasets.fillvalue(Float32)
+            attrs = Dict("scale_factor" => 2f0, "missing_value" => -999f0)
+            data = S._decode_numeric_storage(S._decode_nc_storage, Float32[2, default_fill, -999],
+                                            k -> get(attrs, k, nothing), () -> error("SDS fill query"), true)
+            @test isequal(data, Float32[2, default_fill, NaN])
+        end
+    end
 
     @testset "Bounds have one canonical orientation, including four soundings" begin
         mktempdir() do dir
@@ -258,8 +339,10 @@
                         attrib = ds[name].attrib
                         @test get(attrib, "coordinates", nothing) == coordinates
                         @test get(attrib, "grid_mapping", nothing) == mapping
+                        @test get(attrib, "cell_measures", nothing) ==
+                            (spec isa CubedSphereGridSpec ? "area: cell_area" : nothing)
                         for ref in keys(source_refs)
-                            ref in ("coordinates", "grid_mapping") && continue
+                            ref in ("coordinates", "grid_mapping", "cell_measures") && continue
                             @test !haskey(attrib, ref)
                         end
                     end

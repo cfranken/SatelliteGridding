@@ -31,4 +31,5 @@ include("fixtures.jl")
     include("test_progress.jl")
     include("test_overlap_statistics.jl")
     include("test_coarsen_healpix.jl")
+    include("test_variable_masks.jl")
 end

@@ -5,12 +5,27 @@ const DEFAULT_VERSION_SOURCES = [
     "Metadata/BuildId", "@gesdisc_collection", "Metadata/CollectionLabel", "@CollectionLabel",
 ]
 const DEFAULT_VARIABLE_ATTRIBUTES = [
-    "units", "long_name", "valid_range", "description", "unit", "longname",
+    "units", "long_name", "description", "unit", "longname",
 ]
+
+const _SOURCE_STORAGE_ATTRIBUTES = (
+    "_FillValue", "missing_value", "scale_factor", "add_offset", "_Unsigned",
+    "valid_range", "valid_min", "valid_max",
+)
 
 function _validate_metadata_options(settings)
     settings isa AbstractDict || throw(ArgumentError("metadata must be a table"))
     for (key, value) in settings
+        if key == "overrides"
+            value isa AbstractDict ||
+                throw(ArgumentError("metadata.overrides must be a table of output variables"))
+            for (name, attributes) in value
+                attributes isa AbstractDict &&
+                    all(k in ("units", "long_name") && v isa AbstractString for (k, v) in attributes) ||
+                    throw(ArgumentError("metadata.overrides.$name accepts string units and long_name"))
+            end
+            continue
+        end
         key in ("version_sources", "attributes", "variable_attributes") ||
             throw(ArgumentError("Unknown [metadata] option: $key"))
         value isa AbstractVector && all(x -> x isa AbstractString, value) ||
@@ -18,7 +33,7 @@ function _validate_metadata_options(settings)
     end
     # These describe the source's storage, not the gridded Float32 values.
     for name in get(settings, "variable_attributes", DEFAULT_VARIABLE_ATTRIBUTES)
-        name in ("_FillValue", "missing_value", "scale_factor", "add_offset", "_Unsigned") &&
+        name in _SOURCE_STORAGE_ATTRIBUTES &&
             throw(ArgumentError("Cannot copy storage attribute '$name' into gridded variables"))
     end
     nothing
@@ -30,14 +45,28 @@ mutable struct InputMetadata
     attributes::Dict{String,Vector{Any}}
     product_versions::Set{String}
     warned::Set{String}
+    input_file_list::Union{Nothing,String}
+    variable_attributes::Dict{String,Dict{String,Any}}
+    source_units::Dict{String,String}
 end
 
-function InputMetadata(config::DataSourceConfig)
+function InputMetadata(config::DataSourceConfig, source=nothing, days=nothing)
     settings = Dict{String,Any}(get(config.options, "metadata", Dict()))
     _validate_metadata_options(settings)
+    attributes = Dict{String,Dict{String,Any}}(
+        name => Dict{String,Any}(attrs) for (name, attrs) in get(settings, "overrides", Dict()))
+    for name in keys(attributes)
+        (haskey(config.grid_vars, name) || haskey(config.derived, name)) ||
+            throw(ArgumentError("metadata.overrides references unknown output variable '$name'"))
+    end
     InputMetadata(settings, Dict{String,Vector{Any}}(), Dict{String,Vector{Any}}(),
-                  Set{String}(), Set{String}())
+                  Set{String}(), Set{String}(), _input_file_list(source, days), attributes, Dict{String,String}())
 end
+
+_input_file_list(source, days) = nothing
+_input_file_list(source::FileListInputSource, days) =
+    JSON.json(OrderedDict(string(day) => days[day] for day in sort!(collect(keys(days)))
+                          if haskey(source.files, day)))
 
 function _git_output(root, args...)
     try
@@ -122,7 +151,12 @@ end
 
 function _input_metadata_attributes(metadata::InputMetadata)
     versions = sort!(collect(metadata.product_versions))
-    Dict("source_versions" => JSON.json(metadata.versions),
-         "source_metadata" => JSON.json(metadata.attributes),
-         "satellite_product_version" => isempty(versions) ? "unknown" : join(versions, "; "))
+    attributes = Dict("source_versions" => JSON.json(metadata.versions),
+                      "source_metadata" => JSON.json(metadata.attributes),
+                      "satellite_product_version" => isempty(versions) ? "unknown" : join(versions, "; "))
+    if metadata.input_file_list !== nothing
+        attributes["input_source"] = "file_list"
+        attributes["input_file_list"] = metadata.input_file_list
+    end
+    attributes
 end

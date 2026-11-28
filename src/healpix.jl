@@ -9,7 +9,6 @@ const _HEALPIX_POLAR_COLATITUDE = 0.01  # healpy's angular projection crossover,
 const _HEALPIX_TIE_TOLERANCE = 128eps(Float64)
 # Largest power of two for which the cell count fits in Int64.
 const _HEALPIX_MAX_NSIDE = Int64(1) << 29
-const _HEALPIX_EARTH_RADIUS = 6.371e6  # metres
 const _HEALPIX_COORD_CHUNK = 1 << 16  # cells per coordinate write
 const _HEALPIX_VERTICES = 4
 
@@ -394,12 +393,12 @@ function write_coordinates!(ds, spec::HEALPixGridSpec)
     mapping = defVar(ds, "healpix", Int32, ();
         attrib=["grid_mapping_name" => "healpix", "refinement_level" => spec.level,
                 "indexing_scheme" => "nested",
-                "earth_radius" => _HEALPIX_EARTH_RADIUS])
+                "earth_radius" => _EARTH_RADIUS])
     area = defVar(ds, "cell_area", Float64, ();
         attrib=["standard_name" => "cell_area", "units" => "m2",
                 "comment" => "Cells subtend equal solid angle on the sphere. Geodetic latitude is used as spherical latitude, as for the cubed sphere. True WGS84 areas vary by about 1.35% from equator to pole (−0.45% at the equator, +0.90% at the poles relative to cell_area)."])
     mapping[] = Int32(0)
-    area[] = 4pi * _HEALPIX_EARTH_RADIUS^2 / npix
+    area[] = 4pi * _EARTH_RADIUS^2 / npix
 
     lons, lats = Vector{Float64}(undef, chunk), Vector{Float64}(undef, chunk)
     if spec.cell_bounds

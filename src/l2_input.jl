@@ -62,7 +62,7 @@ end
 
 function _read_l2_radius(fin, config::DataSourceConfig, n::Integer)
     if haskey(config.basic, "radius")
-        radius = vec(read_nc_variable(fin, config.basic["radius"]))
+        radius = _read_l2_geolocation(fin, config.basic["radius"])
         length(radius) == n ||
             error("Radius variable '$(config.basic["radius"])' has $(length(radius)) values, expected $n")
         return radius
@@ -170,16 +170,12 @@ end
 # Use the same input preparation for rectangular and spherical grids and KA backends.
 function _with_l2_observations(f, filepath, config, spec::AbstractGridSpec{T}, method,
                                nc_vars, fill_attrib, progress;
-                               metadata=nothing, value_type=T) where {T}
+                               metadata=nothing, value_type=T, variable_masks=SharedMasks()) where {T}
     Dataset(filepath) do fin
         _capture_input_metadata!(metadata, fin)
-        if fill_attrib && nc_vars !== nothing
-            attributes = get(get(config.options, "metadata", Dict()),
-                             "variable_attributes", DEFAULT_VARIABLE_ATTRIBUTES)
-            copy_variable_attributes!(nc_vars, fin, config.grid_vars; attributes)
-        end
-        observations = _prepare_l2_observations(fin, config, spec, method, progress, filepath; value_type)
+        observations = _prepare_l2_observations(fin, config, spec, method, progress, filepath; value_type, variable_masks)
         observations === nothing || f(observations)
+        fill_attrib && _capture_variable_attributes!(nc_vars, fin, config, metadata)
     end
     nothing
 end
@@ -189,7 +185,7 @@ _l2_file_in_bounds(spec::RectangularGridSpec, lat, lon) =
     any(i -> in_bounds(spec, lat[i], lon[i]), eachindex(lat, lon))
 
 function _prepare_l2_observations(fin, config, spec::AbstractGridSpec{T}, method,
-                                  progress, filepath; value_type=T) where {T}
+                                  progress, filepath; value_type=T, variable_masks=SharedMasks()) where {T}
     lat_center, lon_center, lat_bounds, lon_bounds = _read_l2_geometry(fin, config, method, spec)
     if !_l2_file_in_bounds(spec, lat_center, lon_center)
         ProgressMeter.next!(progress; showvalues=[(:File, filepath), (:N_pixels, 0)])
@@ -201,28 +197,97 @@ function _prepare_l2_observations(fin, config, spec::AbstractGridSpec{T}, method
 
     # Materialize only selected rows in the shared matrix, rather than an
     # all-soundings × all-variables matrix followed by another full copy.
-    values = Matrix{value_type}(undef, length(idx), length(config.grid_vars))
+    values = Matrix{value_type}(undef, length(idx), length(config.grid_vars) + length(config.derived))
+    read_input(path) = _select_l2_values(fin, path, value_type, idx, size(lat_bounds, 1))
     for (column, path) in enumerate(Base.values(config.grid_vars))
-        data = _read_l2_values(fin, path, value_type)
-        length(data) == size(lat_bounds, 1) ||
-            throw(DimensionMismatch("Variable '$path' has $(length(data)) values; expected $(size(lat_bounds, 1)) soundings"))
-        copyto!(view(values, :, column), view(data, idx))
+        copyto!(view(values, :, column), read_input(path))
+    end
+    if !isempty(config.derived)
+        path_columns = Dict(path => i for (i, path) in enumerate(Base.values(config.grid_vars)))
+        _fill_derived_columns!(values, config, path -> begin
+            column = get(path_columns, path, nothing)
+            column === nothing ? read_input(path) : view(values, :, column)
+        end)
     end
     lat = lat_center[idx]
     lon = lon_center[idx]
     lat_c = lat_bounds[idx, :]
     lon_c = lon_bounds[idx, :]
-    finite = vec(all(isfinite, values; dims=2)) .&
-             vec(all(isfinite, lat_c; dims=2)) .& vec(all(isfinite, lon_c; dims=2)) .&
-             isfinite.(lat) .& isfinite.(lon)
-    _validate_l2_geolocation!(finite, spec, lat, lon, lat_c, lon_c)
+    geometry_valid = vec(all(isfinite, lat_c; dims=2)) .& vec(all(isfinite, lon_c; dims=2)) .&
+                     isfinite.(lat) .& isfinite.(lon)
+    finite, n_oversample = _screen_l2_rows!(variable_masks, spec, method, values, geometry_valid,
+                                          lat, lon, lat_c, lon_c)
     any(finite) || return nothing
     if !all(finite)
         values = values[finite, :]
-        lat, lon = lat[finite], lon[finite]
-        lat_c, lon_c = lat_c[finite, :], lon_c[finite, :]
+        lat = lat[finite]
+        lon = lon[finite]
+        lat_c = lat_c[finite, :]
+        lon_c = lon_c[finite, :]
     end
-    (; values, lat, lon, lat_bounds=lat_c, lon_bounds=lon_c)
+    (; values, lat, lon, lat_bounds=lat_c, lon_bounds=lon_c, n_oversample)
+end
+
+function _screen_l2_rows!(masks::SharedMasks, spec, method, values, valid, lat, lon, lat_c, lon_c)
+    valid .&= _finite_l2_rows(masks, values)
+    _validate_l2_geolocation!(valid, spec, lat, lon, lat_c, lon_c)
+    valid, method.n_oversample
+end
+
+function _screen_l2_rows!(masks::IndependentMasks, spec, method, values, valid, lat, lon, lat_c, lon_c)
+    _validate_l2_geolocation!(valid, spec, lat, lon, lat_c, lon_c)
+    n = _independent_oversampling(spec, method, valid, lat, lon, lat_c, lon_c)
+    valid .&= _finite_l2_rows(masks, values)
+    valid, n
+end
+
+_independent_oversampling(spec, method, valid, lat, lon, lat_c, lon_c) = method.n_oversample
+function _independent_oversampling(spec::RectangularGridSpec, method, valid, lat, lon, lat_c, lon_c)
+    n = method.n_oversample
+    (n !== nothing || !any(valid)) && return n
+    obs = (lat=view(lat, valid), lon=view(lon, valid),
+           lat_bounds=view(lat_c, valid, :), lon_bounds=view(lon_c, valid, :))
+    ilat, ilon, _ = _rectangular_indices(obs, spec, method)
+    _l2_oversampling(ilat, ilon, nothing)
+end
+
+_finite_l2_rows(::SharedMasks, values) = vec(all(isfinite, values; dims=2))
+
+function _finite_l2_rows(::IndependentMasks, values)
+    finite = falses(size(values, 1))
+    # Keep missing values distinct from finite values that overflow when KA narrows.
+    @inbounds for v in axes(values, 2), i in axes(values, 1)
+        x = values[i, v]
+        if isfinite(x)
+            finite[i] = true
+        else
+            values[i, v] = oftype(x, NaN)
+        end
+    end
+    finite
+end
+
+function _select_l2_values(fin, path, value_type, idx, n_soundings)
+    data = _read_l2_values(fin, path, value_type)
+    length(data) == n_soundings ||
+        throw(DimensionMismatch("Variable '$path' has $(length(data)) values; expected $n_soundings soundings"))
+    view(data, idx)
+end
+
+function _fill_derived_columns!(values, config, read_input)
+    offset = length(config.grid_vars)
+    for (column, derived) in enumerate(Base.values(config.derived))
+        _derive!(view(values, :, offset + column), derived.operation, derived.inputs, read_input)
+    end
+    nothing
+end
+
+function _derive!(result, ::Product, inputs, read_input)
+    copyto!(result, read_input(first(inputs)))
+    for input in Iterators.drop(inputs, 1)
+        result .*= read_input(input)
+    end
+    nothing
 end
 
 function _rectangular_indices(observations, spec::RectangularGridSpec, method)

@@ -11,8 +11,6 @@ lon_bnd = "PRODUCT/SUPPORT_DATA/GEOLOCATIONS/longitude_bounds"
 sif_743 = "PRODUCT/SIF_743"
 sif_743_corr = "PRODUCT/SIF_Corr_743"
 sif_743_err = "PRODUCT/SIF_ERROR_743"
-sif_735 = "PRODUCT/SIF_735"
-sif_735_corr = "PRODUCT/SIF_Corr_735"
 cloud_fraction = "PRODUCT/SUPPORT_DATA/INPUT_DATA/cloud_fraction_L2"
 
 [filter]

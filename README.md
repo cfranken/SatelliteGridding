@@ -81,10 +81,19 @@ close(ds)
 |:--------|:--------|:------------|
 | `n_oversample` | `nothing` (auto) | Sub-pixel factor per footprint side. `nothing` = auto-compute from footprint/grid ratio |
 | `footprint_method` | `SubpixelGridding(...)` | Geometry method for direct `grid_l2` calls. Use `CircularFootprintGridding(...)` for circular footprints |
+| `variable_masks` | config or `SharedMasks()` | Use `IndependentMasks()` for per-variable science masks and weights |
 | `compute_std` | `false` | Also compute per-cell standard deviation |
 | `outfile` | `"gridded_output.nc"` | Output NetCDF file path |
 | `backend` | `nothing` (sequential) | Compute backend — `nothing`, `CPU()`, `CUDABackend()`, `MetalBackend()`, or another compatible KernelAbstractions backend |
 | `accumulator_precision` | Backend default | KA weights and daily moments. Float64 on KA CPU and CUDA, Float32 on Metal. |
+
+To keep valid retrievals when another field has missing values, use
+`variable_masks=IndependentMasks()`, `--variable-masks independent`, or
+`variable_masks = "independent"` under `[options]`. Each field receives its
+own fractional weight sum `n_<var>` and optional statistics `sum_w2_<var>`
+and `n_soundings_<var>`. Means and standard deviations link to their weights
+through metadata. Center, MODIS, and vegetation gridding require shared
+masks. See the [variable mask configuration](docs/src/config.md#variable-masks).
 
 ### Center-coordinate gridding (MODIS)
 
@@ -195,6 +204,7 @@ Run `julia --project=. bin/grid.jl l2 --help` for all options.
 | `--startDate` / `--stopDate` | `2018-03-07` / `2018-10-31` | Date range (YYYY-MM-DD) |
 | `--dDays` | 8 | Time step in days (or months with `--monthly`) |
 | `--monthly` | false | Use months instead of days |
+| `--variable-masks` | config or `shared` | Use `independent` for per-variable science masks and weights |
 | `--nOversample` | Automatic | Use `0` or omit for automatic sampling. Use 1 to 1024 for a fixed sub-pixel factor. |
 | `--footprint` | `quad` | Footprint geometry: `quad` or `circle` |
 | `--compSTD` | false | Compute standard deviation |
@@ -221,7 +231,6 @@ lon_bnd = "PRODUCT/SUPPORT_DATA/GEOLOCATIONS/longitude_bounds"
 
 [grid]
 sif_743 = "PRODUCT/SIF_743"
-sif_735 = "PRODUCT/SIF_735"
 
 [filter]
 "PRODUCT/SUPPORT_DATA/GEOLOCATIONS/solar_zenith_angle" = "< 80"
@@ -234,13 +243,32 @@ sif_735 = "PRODUCT/SIF_735"
 |:--------|:---------|:------------|
 | `[basic]` | required for `l2`; optional for `center` | Variable paths for `lat`, `lon`, `lat_bnd`, `lon_bnd`, and optional circular `radius`. Center mode only needs `lat`/`lon`, and MODIS can use generated sinusoidal geolocation instead |
 | `[grid]` | yes | Output name → input variable path. All listed variables are gridded |
+| `[derived]` | no | Additional outputs computed per sounding before gridding |
 | `[filter]` | no | Quality filters using string expressions (see below) |
 | `[center]` | no | Scale/fill options, MODIS pixel count, and explicit vegetation-index band roles for center gridding |
 | `[circle]` | no | Circular-footprint options: scalar `radius` and `radius_unit` (`degrees`, `km`, or `m`) |
 | `[output]` | no | NetCDF precision, rounding, compression, chunking, checksum, and science fill value |
-| `[metadata]` | no | Source version selectors and input metadata to retain |
-| `filePattern` | yes | Glob pattern with `YYYY`/`MM`/`DD`/`DOY`/`YYMMDD` placeholders |
-| `folder` | yes | Root directory for input files (also supports date placeholders) |
+| `[metadata]` | no | Source version selectors, retained attributes, and output metadata overrides |
+| `filePattern` | for pattern input | Glob pattern with `YYYY`/`MM`/`DD`/`DOY`/`YYMMDD` placeholders |
+| `folder` | for pattern input | Root directory for input files (also supports date placeholders) |
+
+Pass `--file-list inputs.json` to `l2` or `center` to use a JSON mapping such as
+`{"2021-06-20":["/data/granule_b.nc","/data/granule_a.nc"]}`. In Julia, pass
+`input_source=Dict(Date(2021, 6, 20) => ["/data/granule_b.nc", "/data/granule_a.nc"])`
+to a gridding entry point. Files are assigned to their listed UTC days and
+accumulated in list order. Each file can appear only once across the mapping.
+Missing or empty files raise an error when listed for a day covered by the run.
+
+To grid daily-scaled SIF uncertainty, multiply the input variables before
+averaging. The output follows the `[grid]` fields. Its default long name lists the
+input names, and its units combine the inputs' dimensional factors.
+Set either attribute in `[metadata.overrides.daily_uncertainty]`.
+
+```toml
+[derived.daily_uncertainty]
+operation = "product"
+inputs = ["SIF_Uncertainty_740nm", "Science/daily_correction_factor"]
+```
 
 ### Output size and missing values
 
@@ -274,8 +302,10 @@ values. A positive `n` can accompany missing science data, for example below
 `min_count` in center mode or when a standard deviation overflows.
 NCDatasets and CF-aware readers decode science `_FillValue` as missing.
 `[center] fill_value` still describes **input** values; `[output] fill_value`
-controls the gridded file. Input netCDF packing and missing-value attributes are
-decoded before L2 science values and quality filters are used.
+controls the gridded file. The gridding readers check declared fill and missing
+codes before CF unpacking. When a variable has no `_FillValue` attribute, the
+netCDF default fill of its storage type is treated as missing. A missing quality
+value fails its filter.
 
 To archive Float64 results exactly, accumulate in Float64, set
 `precision = "float64"`, and set `significant_digits_mean` and
@@ -294,9 +324,14 @@ for aggregation inputs, including HEALPix 4:1 coarsening and regridding. At
 fine `nside`, quantization of nearly equal child means can dominate a small
 parent standard deviation.
 
-Zarr output requires `precision = "float32"` and ignores `significant_digits_*`.
+Shared-mask Zarr requires `precision = "float32"` and ignores `significant_digits_*`.
 It narrows science values and standard errors to Float32 and rounds weights
 to Int16 counts, with NaN science fill and a `-1` count for unobserved cells.
+Independent-mask Zarr uses the configured science precision and writes
+fractional weights, population standard deviations and optional overlap
+statistics on rectangular and cubed-sphere grids.
+Cubed-sphere netCDF and Zarr output include Float64 `cell_area(nf, Ydim, Xdim)`
+in m², using the same spherical Earth radius as HEALPix.
 
 Start with level 4, then compare level 1 for write speed and level 9 for smaller
 compressed files on representative data. Byte shuffling is optional. It can help
@@ -354,9 +389,9 @@ and `Group/name` for small metadata variables (at most 1024 elements). Additiona
 metadata is stored in the NetCDF global `source_metadata` JSON mapping; distinct
 values are retained across inputs. `variable_attributes` selects attributes
 copied to gridded science variables from the first input; its default is
-`units`, `long_name`, `valid_range`, `description`, `unit`, and `longname`.
-Copying packing or missing-value attributes is rejected because output storage
-is configured separately. Metadata extraction currently uses netCDF inputs;
+`units`, `long_name`, `description`, `unit`, and `longname`.
+Source packing, missing-value, and valid-range attributes are excluded from
+gridded science variables. Metadata extraction currently uses netCDF inputs;
 center-mode HDF4 inputs retain software provenance but skip source metadata.
 
 Additive Zarr stores retain cumulative source versions and software provenance
@@ -381,9 +416,11 @@ Filters are defined in the `[filter]` section using intuitive string syntax:
 | Expression | Meaning | Example |
 |:-----------|:--------|:--------|
 | `"< value"` | Less than | `"< 80"` |
+| `"<= value"` | Less than or equal to | `"<= 80"` |
 | `"> value"` | Greater than | `"> 0.5"` |
+| `">= value"` | Greater than or equal to | `">= 0.5"` |
 | `"== value"` | Equality | `"== 0"` |
-| `"lo < x < hi"` | Range (exclusive) | `"1600 < x < 2200"` |
+| `"lo < x <= hi"` | Range with independent bounds | `"1600 <= x < 2200"` |
 
 All filters are combined with AND logic.
 
@@ -391,7 +428,7 @@ All filters are combined with AND logic.
 
 | File | Instrument | Variables |
 |:-----|:-----------|:----------|
-| `examples/tropomi_sif.toml` | TROPOMI | SIF 743nm, SIF 735nm, cloud fraction |
+| `examples/tropomi_sif.toml` | TROPOMI | SIF 743nm, cloud fraction |
 | `examples/tropomi_no2.toml` | TROPOMI | Tropospheric NO₂ column |
 | `examples/tropomi_ch4.toml` | TROPOMI | CH₄ mixing ratio |
 | `examples/tropomi_co.toml` | TROPOMI | CO total column |

@@ -36,7 +36,7 @@ enabling numerically stable computation of mean and variance in a single pass.
 """
 function accumulate_footprint!(grid_data::AbstractArray{T,3},
                                grid_std::Union{Nothing,AbstractArray{T,3}},
-                               grid_weights::AbstractMatrix{T},
+                               grid_weights::AbstractArray{T},
                                compute_std::Bool,
                                lat_idx::AbstractMatrix, lon_idx::AbstractMatrix,
                                values::AbstractMatrix,
@@ -47,8 +47,9 @@ function accumulate_footprint!(grid_data::AbstractArray{T,3},
                                lats0_buf::AbstractVector,
                                lons0_buf::AbstractVector,
                                lats1_buf::AbstractVector,
-                               lons1_buf::AbstractVector, overlap=nothing) where {T}
-    n_lon, n_lat = size(grid_weights)
+                               lons1_buf::AbstractVector, overlap=nothing, masks=SharedMasks()) where {T}
+    _check_mask_layout(masks, grid_data, grid_weights)
+    n_lon, n_lat = _spatial_shape(grid_weights)
 
     # Compute grid-cell indices for all 4 corners
     ilon = floor.(Int32, lon_idx)
@@ -70,7 +71,7 @@ function accumulate_footprint!(grid_data::AbstractArray{T,3},
             row = ilat[i, 1]
             if 1 <= col <= n_lon && 1 <= row <= n_lat
                 _welford_footprint!(grid_data, grid_std, grid_weights, compute_std,
-                                    col, row, values, i, n_vars, T(1), overlap)
+                                    col, row, values, i, n_vars, T(1), overlap, masks)
             end
         elseif dim_lon[i] < n_oversample
             # Oversample path: footprint spans multiple cells
@@ -79,7 +80,7 @@ function accumulate_footprint!(grid_data::AbstractArray{T,3},
             floor_indices!(ix_buf, iy_buf, points_buf)
 
             _update_quad_samples!(grid_data, grid_std, grid_weights, compute_std,
-                                  ix_buf, iy_buf, values, i, n_vars, fac, cells, overlap)
+                                  ix_buf, iy_buf, values, i, n_vars, fac, cells, overlap, masks)
         end
     end
     nothing
@@ -89,20 +90,20 @@ _quad_cell_buffer(::Nothing, n) = nothing
 _quad_cell_buffer(::NamedTuple, n) = Vector{Int}(undef, n)
 
 @inline function _update_quad_samples!(data, m2, weights, compute_std, ix, iy, values,
-                                      fp, n_vars, fac, ::Nothing, ::Nothing)
-    n_lon, n_lat = size(weights)
+                                      fp, n_vars, fac, ::Nothing, ::Nothing, masks)
+    n_lon, n_lat = _spatial_shape(weights)
     @inbounds for k in eachindex(ix)
         col, row = iy[k], ix[k]
         if 1 <= col <= n_lon && 1 <= row <= n_lat
-            _welford_update!(data, m2, weights, compute_std, col, row, values, fp, n_vars, fac)
+            _welford_footprint!(data, m2, weights, compute_std, col, row, values, fp, n_vars, fac, nothing, masks)
         end
     end
     nothing
 end
 
 function _update_quad_samples!(data, m2, weights, compute_std, ix, iy, values,
-                               fp, n_vars, fac, cells::Vector, overlap)
-    n_lon, n_lat = size(weights)
+                               fp, n_vars, fac, cells::Vector, overlap, masks)
+    n_lon, n_lat = _spatial_shape(weights)
     occupied = 0
     @inbounds for k in eachindex(ix)
         col, row = iy[k], ix[k]
@@ -112,7 +113,7 @@ function _update_quad_samples!(data, m2, weights, compute_std, ix, iy, values,
         end
     end
     _update_footprint_cells!(data, m2, weights, compute_std, values, fp, n_vars,
-                             cells, occupied, length(ix), overlap)
+                             cells, occupied, length(ix), overlap, masks)
 end
 
 """
@@ -239,7 +240,8 @@ buffer `cells`, sized for the largest sample count.
 function _accumulate_unit_vector_footprints!(data::AbstractArray{T,3}, m2, weights,
                                              compute_std, spec::AbstractSphericalGridSpec,
                                              lat_c, lon_c, values, n_override, cells,
-                                             overlap=nothing) where {T}
+                                             overlap=nothing, masks=SharedMasks()) where {T}
+    _check_mask_layout(masks, data, weights)
     locator = _device_locator(spec, Float64)
     cell_spacing = _device_cell_spacing(locator, Float64)
     n_pixels, n_vars = size(values)
@@ -259,13 +261,13 @@ function _accumulate_unit_vector_footprints!(data::AbstractArray{T,3}, m2, weigh
             end
         end
         _update_footprint_cells!(data, m2, weights, compute_std, values, i, n_vars,
-                                 cells, n_samples, n_samples, overlap)
+                                 cells, n_samples, n_samples, overlap, masks)
     end
     nothing
 end
 
 function _update_footprint_cells!(data, m2, weights, compute_std, values, fp, n_vars,
-                                 cells, occupied, denominator, overlap)
+                                 cells, occupied, denominator, overlap, masks)
     n_cols = size(weights, 1)
     T = eltype(weights)
     # Sort one footprint's cell indices so repeats are contiguous.
@@ -280,7 +282,7 @@ function _update_footprint_cells!(data, m2, weights, compute_std, values, fp, n_
         row, col = divrem(cell - 1, n_cols)
         weight = T((next_hit - first_hit) / denominator)
         _welford_footprint!(data, m2, weights, compute_std, col + 1, row + 1,
-                            values, fp, n_vars, weight, overlap)
+                            values, fp, n_vars, weight, overlap, masks)
         first_hit = next_hit
     end
     nothing
@@ -306,7 +308,7 @@ or beyond the poles are dropped rather than wrapped.
 """
 function accumulate_circular_footprint!(grid_data::AbstractArray{T,3},
                                         grid_std::Union{Nothing,AbstractArray{T,3}},
-                                        grid_weights::AbstractMatrix{T},
+                                        grid_weights::AbstractArray{T},
                                         compute_std::Bool,
                                         center_lat_idx::AbstractVector,
                                         center_lon_idx::AbstractVector,
@@ -314,8 +316,9 @@ function accumulate_circular_footprint!(grid_data::AbstractArray{T,3},
                                         lon_idx::AbstractMatrix,
                                         values::AbstractMatrix,
                                         n_pixels::Int, n_vars::Int,
-                                        n_oversample::Int, overlap=nothing) where {T}
-    n_lon, n_lat = size(grid_weights)
+                                        n_oversample::Int, overlap=nothing, masks=SharedMasks()) where {T}
+    _check_mask_layout(masks, grid_data, grid_weights)
+    n_lon, n_lat = _spatial_shape(grid_weights)
     hits = Dict{Tuple{Int,Int},Int}()
 
     @inbounds for i in 1:n_pixels
@@ -341,21 +344,21 @@ function accumulate_circular_footprint!(grid_data::AbstractArray{T,3},
             col = floor(Int, clon)
             if 1 <= col <= n_lon && 1 <= row <= n_lat
                 _welford_footprint!(grid_data, grid_std, grid_weights, compute_std,
-                                    col, row, values, i, n_vars, one(T), overlap)
+                                    col, row, values, i, n_vars, one(T), overlap, masks)
             end
         else
             for ((col, row), count) in hits
                 weight = T(count / inside_count)
                 _welford_footprint!(grid_data, grid_std, grid_weights, compute_std,
-                                    col, row, values, i, n_vars, weight, overlap)
+                                    col, row, values, i, n_vars, weight, overlap, masks)
             end
         end
     end
     nothing
 end
 
-Base.@propagate_inbounds function _welford_footprint!(data, m2, weights, compute_std, col, row,
-                                                      values, fp, n_vars, w, overlap)
+Base.@propagate_inbounds function _welford_footprint!(data, m2, weights::AbstractMatrix, compute_std, col, row,
+                                                      values, fp, n_vars, w, overlap, ::SharedMasks)
     _welford_update!(data, m2, weights, compute_std, col, row, values, fp, n_vars, w)
     _record_overlap!(overlap, _rect_cell_id(col, row, size(weights, 1)), w, Val(false))
     nothing
@@ -372,12 +375,30 @@ with the given `weight` to the running mean at `grid_data[col, row, :]`.
     grid_weights[col, row] += weight
     w = grid_weights[col, row]
     for z in 1:n_vars
-        mean_old = grid_data[col, row, z]
-        grid_data[col, row, z] = mean_old + weight / w * (values[pixel_idx, z] - mean_old)
-        if compute_std
-            grid_std[col, row, z] += weight * (values[pixel_idx, z] - mean_old) *
-                                     (values[pixel_idx, z] - grid_data[col, row, z])
-        end
+        _welford_value!(grid_data, grid_std, compute_std, col, row, z, values[pixel_idx, z], weight, w)
+    end
+    nothing
+end
+
+@inline function _welford_footprint!(data, m2, weights::AbstractArray{T,3}, compute_std,
+                                     col, row, values, fp, n_vars, w, overlap, ::IndependentMasks) where {T}
+    cell = _rect_cell_id(col, row, size(weights, 1))
+    stride = _spatial_length(weights)
+    @inbounds for v in 1:n_vars
+        x = T(values[fp, v])
+        isnan(x) && continue
+        weights[col, row, v] += w
+        _welford_value!(data, m2, compute_std, col, row, v, x, w, weights[col, row, v])
+        _record_overlap!(overlap, cell + (v - 1) * stride, w, Val(false))
+    end
+    nothing
+end
+
+Base.@propagate_inbounds function _welford_value!(data, m2, compute_std, col, row, v, x, weight, total)
+    old = data[col, row, v]
+    data[col, row, v] = old + weight / total * (x - old)
+    if compute_std
+        m2[col, row, v] += weight * (x - old) * (x - data[col, row, v])
     end
     nothing
 end
@@ -586,7 +607,7 @@ end
 
 Convert Welford M2 accumulator to standard deviation: `std = sqrt(M2 / weight)`.
 """
-function finalize_std!(grid_std::AbstractArray{T,3}, grid_weights::AbstractMatrix{T}) where {T}
+function finalize_std!(grid_std::AbstractArray{T,3}, grid_weights::AbstractMatrix{T}, ::SharedMasks=SharedMasks()) where {T}
     nlon, nlat, nvars = size(grid_std)
     @inbounds for j in 1:nlat, i in 1:nlon
         w = grid_weights[i, j]
@@ -594,6 +615,16 @@ function finalize_std!(grid_std::AbstractArray{T,3}, grid_weights::AbstractMatri
             for z in 1:nvars
                 grid_std[i, j, z] = sqrt(grid_std[i, j, z] / w)
             end
+        end
+    end
+    nothing
+end
+
+function finalize_std!(grid_std::AbstractArray{T,3}, grid_weights::AbstractArray{T,3}, ::IndependentMasks) where {T}
+    @inbounds for i in eachindex(grid_std, grid_weights)
+        w = grid_weights[i]
+        if w > eps(T)
+            grid_std[i] = sqrt(grid_std[i] / w)
         end
     end
     nothing

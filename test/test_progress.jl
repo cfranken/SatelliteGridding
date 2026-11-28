@@ -25,6 +25,41 @@ end
 
 using Logging
 
+@testset "CLI explicit file lists" begin
+    mktempdir() do dir
+        input = joinpath(dir, "undated.nc")
+        _accuracy_input(input, [(1.1, 1.2, 1.1, 1.2)], Float32[4])
+        config = joinpath(dir, "explicit.toml")
+        write(config, """
+            [basic]
+            lat = "lat"
+            lon = "lon"
+            lat_bnd = "lat_bounds"
+            lon_bnd = "lon_bounds"
+            [grid]
+            signal = "signal"
+            [center]
+            min_count = 1
+            """)
+        file_list = joinpath(dir, "input.json")
+        S = SatelliteGridding
+        mapping = Dict("2021-01-04" => [input])
+        write(file_list, S.JSON.json(mapping))
+        out = joinpath(dir, "out.nc")
+        for command in ("l2", "center")
+            ProgressTestCLI.main([command, "--config", config, "--file-list", file_list,
+                "--startDate", "2021-01-04", "--stopDate", "2021-01-04", "--dDays", "1",
+                "--latMin", "0", "--latMax", "2", "--lonMin", "0", "--lonMax", "2",
+                "--dLat", "2", "--dLon", "2", "--quiet", "--outFile", out])
+            Dataset(out) do ds
+                @test only(ds["signal"][:]) == 4
+                @test Date(only(ds["time"][:])) == Date(2021, 1, 4)
+                @test S.JSON.parse(ds.attrib["input_file_list"]) == mapping
+            end
+        end
+    end
+end
+
 @testset "CLI quiet and noProgress" begin
     scratch = mkpath(joinpath(@__DIR__, "..", ".scratch"))
     mktempdir(scratch) do dir

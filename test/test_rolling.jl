@@ -233,7 +233,7 @@ function _test_ka_mean_refinement(dir, backend)
     bounds = (lo=fill(S._ka_ordered_key(1f0), size(mean)),
               hi=fill(S._ka_ordered_key(3f0), size(mean)))
     S._correct_ka_moments_ka!(backend, 1)(mean, nothing, residual, weights, reference,
-                                       bounds, Val(true); ndrange=1)
+                                       bounds, Val(true), SharedMasks(); ndrange=1)
     KernelAbstractions.synchronize(backend)
     @test Float64(mean[1]) + Float64(residual[1]) == 1.0
 

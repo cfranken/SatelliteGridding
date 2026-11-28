@@ -18,12 +18,51 @@ lon_bnd = "PRODUCT/SUPPORT_DATA/GEOLOCATIONS/longitude_bounds"
 
 [grid]
 sif_743 = "PRODUCT/SIF_743"
-sif_735 = "PRODUCT/SIF_735"
 
 [filter]
 "PRODUCT/SUPPORT_DATA/GEOLOCATIONS/solar_zenith_angle" = "< 80"
 "PRODUCT/qa_value" = "> 0.5"
 ```
+
+## Variable masks
+
+L2 footprint gridding defaults to `shared` masks. A sounding must pass the
+configured quality filters and have finite values in every requested science
+field. All fields share one weight sum and one set of optional overlap statistics.
+
+To screen science values separately, set the following option.
+
+```toml
+[options]
+variable_masks = "independent"
+```
+
+Each eligible sounding contributes its fractional footprint overlap to every
+field with a finite value. All-missing soundings are dropped. A derived field
+has its own mask and requires finite inputs and a finite result. For example,
+a sounding with valid `sif757` and missing `sif740` contributes to `sif757`
+only. With independent masks, rectangular automatic oversampling selects one
+sample count per file from the geometry- and filter-valid soundings before
+science screening. A field's coverage and moments are independent of the other
+requested science fields. With shared masks, the sample count uses the
+soundings retained after science screening.
+
+Independent output uses `n_<var>` for fractional weights and, when requested,
+`sum_w2_<var>` and `n_soundings_<var>`. Each mean and `<var>_std` has a
+`satellitegridding_weight` link and a CF `ancillary_variables` list.
+The optional statistics also link to their corresponding weight. Read the
+`satellitegridding_role` attributes to identify the linked variables.
+
+Set `[options] min_weight` to require a minimum sum of fractional weights for
+each L2 science mean and standard deviation under either mask policy. The
+default is `1e-10`, which screens empty cells. Weights and overlap statistics
+are written even below an explicit threshold. Omit `min_weight` for HEALPix
+archives that will feed exact coarsening. Center-coordinate gridding, including
+MODIS and vegetation products, requires shared masks and uses `[center] min_count`;
+L2 footprint gridding ignores `min_count`, so one config can serve both.
+NetCDF records the active threshold and `variable_masks` as global attributes.
+An additive Zarr store records the latest run's settings at the root and the
+settings for each science array in its processing provenance.
 
 ## NetCDF storage and provenance
 
@@ -58,21 +97,21 @@ for example in center cells below `min_count` or when a standard deviation
 overflows. When aggregating a variable, mask its weights where it is missing.
 
 Use `statistics = ["sum_w2", "n_soundings"]` to write either or both
-overlap statistics alongside `n` in L2 NetCDF, shared by all science
-variables. `sum_w2` is the sum of squared fractional footprint weights,
+overlap statistics in L2 NetCDF and independent-mask Zarr. Shared-mask
+NetCDF writes one set alongside `n`. Independent masks write a set per field. `sum_w2` is the sum of squared fractional footprint weights,
 stored in the selected output precision without decimal rounding. `n_soundings`
 counts distinct contributing footprints per cell, regardless of the number
 of sub-samples. It is stored as Int32. Gridding and HEALPix coarsening raise
 an overflow error if the count exceeds 2,147,483,647. Both fields store
 zero for empty cells and sum over disjoint days within each rolling window.
-Center-coordinate and Zarr output reject these options.
+Center-coordinate gridding and shared-mask Zarr require an empty statistics list.
 
 For independent soundings with a common mean and variance, use the fractional overlaps
 as reliability weights. With `M2 = n * std²`, compute Kish effective sample
 size `N_eff = n² / sum_w2`, unbiased sample variance
 `s² = M2 / (n − sum_w2/n) = std² * N_eff / (N_eff − 1)`, and standard error
 `SE = std / √(N_eff − 1)`. Require `sum_w2 > 0`, `n_soundings ≥ 2`, and
-`N_eff > 1`. Mask a variable's missing mean or `std` even where the shared
+`N_eff > 1`. Mask a variable's missing mean or `std` even where its
 overlap statistics are present. Avoid `M2 / (n − 1)` and `std / √n`.
 
 Overlapping rolling slices reuse soundings. A footprint shared by adjacent
@@ -106,11 +145,15 @@ means can dominate a small parent standard deviation at fine `nside`.
 L2 NetCDF records `accumulator_precision` and, for spherical grids,
 `geometry_precision` as global attributes.
 
-Zarr output requires `precision = "float32"` and ignores
+Shared-mask Zarr requires `precision = "float32"` and ignores
 `significant_digits_*`. It narrows science values and standard errors to
 Float32 and rounds weights to Int16 counts. Its science fill is NaN and
 its count fill is `-1` for unobserved cells. A small positive weight can
-round to a count of zero.
+round to a count of zero. Independent-mask Zarr on rectangular and cubed-sphere
+grids uses the configured output precision, science fill and rounding. It
+writes fractional weights, population standard deviations and optional
+overlap statistics with the same field names and links as NetCDF. Additive
+writes targeting existing fields must match the store's array schema.
 
 NetCDF outputs always record the package version, nearest Git tag, commit,
 tracked dirty state, Julia version, command (when supplied), and filters.
@@ -124,6 +167,10 @@ detected automatically, including OCO's `product_version`, root `BuildId`, and
 # version_sources = ["@product_version", "@BuildId", "Metadata/BuildId"]
 attributes = ["@institution", "@identifier_product_doi", "Metadata/CollectionLabel"]
 variable_attributes = ["units", "long_name", "description"]
+
+[metadata.overrides.daily_uncertainty]
+units = "W m-2 sr-1 um-1"
+long_name = "Daily SIF uncertainty"
 ```
 
 Use `@name` for global attributes, `Group/@name` for group attributes, and
@@ -131,11 +178,14 @@ Use `@name` for global attributes, `Group/@name` for group attributes, and
 `satellite_product_version` lists distinct primary versions; `source_versions`
 and `source_metadata` are JSON maps retaining all distinct selected values across
 opened input files. Missing optional fields are skipped. Attributes describing
-packing or missing-value storage cannot be copied to science variables. The
-default variable attributes are `units`, `long_name`, `valid_range`,
-`description`, `unit`, and `longname`. Center-mode HDF4 skips source metadata.
+source storage, including packing, fill codes, `valid_range`, `valid_min`, and
+`valid_max`, are excluded from gridded variables. The default variable attributes
+are `units`, `long_name`, `description`, `unit`, and `longname`. Center-mode HDF4
+skips source metadata.
 Additive Zarr stores keep cumulative versions and software provenance per
 science variable in `processing_provenance`.
+Use `[metadata.overrides.<output_name>]` to set a field's `units` or `long_name`.
+Overridden units also apply to its standard deviation or standard error.
 
 ## Top-Level Fields
 
@@ -143,6 +193,27 @@ science variable in `processing_provenance`.
 |:------|:------------|
 | `filePattern` | Glob pattern for input files. Supports date placeholders: `YYYY` (year), `MM` (month), `DD` (day), `DOY` (day of year) |
 | `folder` | Root directory for input data. Also supports `YYYY`/`MM`/`DD` placeholders for date-organized directory trees |
+
+These fields are required for pattern-based discovery. Omit them when you pass
+`input_source` to `grid`, `grid_l2`, or `grid_center`, or use `--file-list`
+on the CLI. An explicit list assigns all soundings in each file to the stated UTC
+day. Files accumulate in the listed order within each day. Unlisted days supply
+no observations. A file can appear only once in the entire mapping, including
+when two paths resolve to the same file through a symlink. Only days covered
+by the output windows are checked for missing or empty files. These checks
+apply even with `keep_going`. A run with no input files stops before opening
+its output destinations. Relative paths resolve against the working directory.
+JSON.jl keeps the last occurrence of a repeated day key, so repeated JSON keys
+cannot be detected after parsing.
+
+```julia
+input_source = Dict(Date(2021, 6, 20) => ["/data/granule_b.nc", "/data/granule_a.nc"])
+grid_l2(config, grid_spec, time_spec; input_source, outfile="daily.nc")
+```
+
+NetCDF records the assignments for the covered days as JSON in `input_file_list`.
+Additive Zarr stores retain these assignments per field in
+`processing_provenance.input_file_lists`.
 
 ### Date Placeholders
 
@@ -201,6 +272,50 @@ Variables are gridded in the order they appear. For MODIS vegetation indices,
 use explicit band-role options in `[center]` so the result does not depend on
 implicit column order.
 
+## `[derived]` Section (Optional)
+
+Each `[derived.<output_name>]` defines an additional output from input variable
+paths, including paths into NetCDF groups. The available operation is `product`
+with two or more inputs. Inputs are multiplied in the listed order for each
+sounding before aggregation. A missing operand makes the product missing.
+
+```toml
+[derived.daily_uncertainty]
+operation = "product"
+inputs = ["SIF_Uncertainty_740nm", "Science/daily_correction_factor"]
+```
+
+Derived fields appear after the `[grid]` fields, in name order. They use the same
+accumulation and output settings as the other science fields. A product's
+default `long_name` is "product of <input> and <input>"; its default units join
+the inputs' units in UDUNITS product notation (`"mW/m2/sr/nm"` times a
+dimensionless factor stays `"mW/m2/sr/nm"`). When multiplying multiple dimensional
+factors, terms containing division are parenthesized, as in `"(mW/m2/sr/nm) s"`.
+Units are omitted when an input has no units. Use
+`[metadata.overrides.<output_name>]` for different values.
+
+The gridded `daily_uncertainty` in this example is the weighted mean
+single-sounding uncertainty `mean_σ`. It equals the error of the cell mean
+when sounding errors are fully positively correlated (ρ = 1). The
+`daily_uncertainty_std` field measures the spread `std_σ` of the single-sounding
+uncertainties. For uncorrelated sounding errors, the cell-mean random error
+is `sqrt(sum(wᵢ² σᵢ²))/n`. When the moments weighted by `wᵢ` also describe
+the uncertainties weighted by `wᵢ²`, this is approximately
+`sqrt((mean_σ² + std_σ²) / N_eff)`, where `N_eff = n² / sum_w2`.
+Use the weight sum and `sum_w2` linked to the uncertainty field under
+independent masks.
+
+## Missing input values
+
+Science values and quality filters honor `_FillValue` and `missing_value`.
+When `_FillValue` is absent, the netCDF default fill is used for Float32 and
+Float64 variables with fill enabled. Integer flags and HDF4 SDS values require
+a declared sentinel to mask a storage code. The reader honors `_Unsigned` and
+checks storage codes before applying CF scale and offset in floating point.
+Missing filter values fail their filter. Center gridding applies the same
+missing-value rule before computing vegetation indices. Configured center
+calibration is applied to HDF4 values after masking.
+
 ## `[center]` Section (Optional)
 
 Center-coordinate options are used by `grid_center`:
@@ -211,7 +326,7 @@ Center-coordinate options are used by `grid_center`:
 | `add_offset` | Offset added after scaling |
 | `fill_value` | Raw value to reject |
 | `valid_min` / `valid_max` | Raw valid range |
-| `min_count` | Minimum observations required before writing a grid-cell value |
+| `min_count` | Minimum observations required before writing a grid-cell value. Default: `5` |
 | `min_nir_reflectance` | Optional low-NIR filter after scaling |
 | `modis_pixels` | MODIS pixels per tile edge; `2400` for 500 m MCD43A4 |
 | `vegetation_red` / `vegetation_nir` / `vegetation_blue` / `vegetation_swir` | `[grid]` keys used for EVI, NDVI, NIRv, and NDWI |
@@ -235,12 +350,27 @@ variable path, and the value is a filter expression.
 | Syntax | Meaning | Example |
 |:-------|:--------|:--------|
 | `"< value"` | Less than | `"< 80"` |
+| `"<= value"` | Less than or equal to | `"<= 80"` |
 | `"> value"` | Greater than | `"> 0.5"` |
+| `">= value"` | Greater than or equal to | `">= 0.5"` |
 | `"== value"` | Equality | `"== 0"` |
-| `"lo < x < hi"` | Range (exclusive) | `"1600 < x < 2200"` |
+| `"lo < x <= hi"` | Range with independently inclusive or exclusive endpoints | `"1600 <= x < 2200"` |
 
-All filters are combined with AND logic — an observation must pass all filters
-to be included in the gridding.
+An observation must pass every configured filter. For unpacked floating-point
+variables, the decimal bound is rounded to the storage float type before
+comparison. For CF-packed variables (integer or floating-point storage with
+`scale_factor`/`add_offset`), decoded values are compared in physical units. A
+value counts as equal to the bound when they differ by no more than the rounding
+of the stored numbers to their types: half an ULP of a floating-point stored
+value, of `scale_factor` (times the code), of `add_offset` and of the bound.
+Integer-valued attributes that their type stores exactly count as exact. For
+integer codes the tolerance stays below half the code spacing, so neighbouring
+codes stay distinct; for floating-point storage, values within that rounding of
+the bound are indistinguishable from it. For example, with a scale of `0.01f0`,
+code `70` passes `>= 0.7` and `== 0.7` and fails `< 0.7`, while `>= 0.705` keeps
+codes from `71`.
+A range with equal endpoints requires both to be inclusive, and an inverted
+range is rejected.
 
 ### Examples
 
@@ -272,7 +402,6 @@ lon_bnd = "PRODUCT/SUPPORT_DATA/GEOLOCATIONS/longitude_bounds"
 
 [grid]
 sif_743 = "PRODUCT/SIF_743"
-sif_735 = "PRODUCT/SIF_735"
 
 [filter]
 "PRODUCT/SUPPORT_DATA/GEOLOCATIONS/solar_zenith_angle" = "< 80"

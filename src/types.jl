@@ -1,3 +1,8 @@
+struct _FilterBound{T<:AbstractFloat}
+    value::T
+    inclusive::Bool
+end
+
 """
     FilterRule
 
@@ -5,7 +10,7 @@ A single filter condition for a NetCDF variable.
 
 # Fields
 - `variable`: Path to the NetCDF variable (may include group separators `/`)
-- `op`: Operation — `:lt`, `:gt`, `:eq`, `:between`
+- `op`: Operation — `:lt`, `:le`, `:gt`, `:ge`, `:eq`, `:between`
 - `lo`: Lower bound (threshold for `:gt`/`:lt`/`:eq`, low end for `:between`)
 - `hi`: Upper bound (only used for `:between`)
 
@@ -15,18 +20,113 @@ A single filter condition for a NetCDF variable.
 "solar_zenith_angle" = "< 80"         # less than
 "qa_value" = "> 0.5"                  # greater than
 "mode" = "== 1"                       # equality
-"methane" = "1600 < x < 2200"         # range (between)
+"methane" = "1600 <= x < 2200"        # range with independent endpoints
 ```
 """
 struct FilterRule
     variable::String
     op::Symbol
-    lo::Float64
-    hi::Float64
+    lower::Union{Nothing,_FilterBound{Float64}}
+    upper::Union{Nothing,_FilterBound{Float64}}
+
+    function FilterRule(variable::String, op::Symbol,
+                        lower::Union{Nothing,_FilterBound{Float64}},
+                        upper::Union{Nothing,_FilterBound{Float64}})
+        if op === :between
+            lower !== nothing && upper !== nothing ||
+                throw(ArgumentError("A range requires two filter bounds"))
+            (lower.value < upper.value ||
+             (lower.value == upper.value && lower.inclusive && upper.inclusive)) ||
+                throw(ArgumentError("Empty or inverted filter range for '$variable'"))
+        elseif op in (:lt, :le)
+            lower === nothing && upper !== nothing && upper.inclusive == (op === :le) ||
+                throw(ArgumentError("$op requires only a matching upper filter bound"))
+        elseif op in (:gt, :ge)
+            upper === nothing && lower !== nothing && lower.inclusive == (op === :ge) ||
+                throw(ArgumentError("$op requires only a matching lower filter bound"))
+        elseif op === :eq
+            lower !== nothing && upper !== nothing && lower.inclusive && upper.inclusive &&
+                lower.value == upper.value || throw(ArgumentError("Equality requires one inclusive value"))
+        else
+            throw(ArgumentError("Unknown filter operator '$op'"))
+        end
+        all(b -> b === nothing || isfinite(b.value), (lower, upper)) ||
+            throw(ArgumentError("Filter bounds must be finite"))
+        new(variable, op, lower, upper)
+    end
 end
 
-FilterRule(variable::String, op::Symbol, value::Real) =
-    FilterRule(variable, op, Float64(value), NaN)
+function FilterRule(variable::String, op::Symbol, value::Real)
+    bound = _FilterBound(Float64(value), op in (:le, :ge, :eq))
+    op in (:lt, :le) && return FilterRule(variable, op, nothing, bound)
+    op in (:gt, :ge) && return FilterRule(variable, op, bound, nothing)
+    op === :eq && return FilterRule(variable, op, bound, bound)
+    op === :between && throw(ArgumentError("A range requires an upper filter bound"))
+    throw(ArgumentError("Unknown filter operator '$op'"))
+end
+
+function FilterRule(variable::String, op::Symbol, lo::Real, hi::Real)
+    op === :between || throw(ArgumentError("An upper filter bound is only accepted for ranges"))
+    FilterRule(variable, op, _FilterBound(Float64(lo), false), _FilterBound(Float64(hi), false))
+end
+
+function Base.getproperty(rule::FilterRule, name::Symbol)
+    name === :lo && return something(rule.lower, rule.upper).value
+    name === :hi && return rule.op === :between ? rule.upper.value : NaN
+    getfield(rule, name)
+end
+
+Base.propertynames(::FilterRule, private::Bool=false) =
+    private ? (:variable, :op, :lo, :hi, :lower, :upper) : (:variable, :op, :lo, :hi)
+
+"""Policy for screening the values of a sounding."""
+abstract type AbstractVariableMasks end
+
+"""Keep soundings with finite values in every requested variable."""
+struct SharedMasks <: AbstractVariableMasks end
+
+"""Accumulate each requested variable using only its own finite values."""
+struct IndependentMasks <: AbstractVariableMasks end
+
+# A weight layout that does not match the policy must fail, not be mis-indexed.
+# Data arrays are `(spatial..., variable)`; shared weights omit the variable axis.
+_check_mask_layout(::SharedMasks, data, weights) =
+    ndims(weights) == ndims(data) - 1 ||
+        throw(ArgumentError("Shared masks need one weight array without a variable axis"))
+_check_mask_layout(::IndependentMasks, data, weights) =
+    size(weights) == size(data) ||
+        throw(ArgumentError("Independent masks need one weight array per variable"))
+
+_parse_variable_masks(masks::AbstractVariableMasks) = masks
+_parse_variable_masks(masks) = throw(ArgumentError("variable_masks must be shared or independent"))
+function _parse_variable_masks(masks::AbstractString)
+    masks == "shared" && return SharedMasks()
+    masks == "independent" && return IndependentMasks()
+    throw(ArgumentError("variable_masks must be shared or independent"))
+end
+
+_variable_masks(options::AbstractDict, override=nothing) =
+    _parse_variable_masks(override === nothing ? get(options, "variable_masks", SharedMasks()) : override)
+_mask_policy_name(::SharedMasks) = "shared"
+_mask_policy_name(::IndependentMasks) = "independent"
+
+_weight_shape(::SharedMasks, shape, n_vars) = shape
+_weight_shape(::IndependentMasks, shape, n_vars) = (shape..., n_vars)
+_weight_slice(::SharedMasks, weights, v) = weights
+_weight_slice(::IndependentMasks, weights, v) = view(weights, :, :, v)
+@inline _weight_index(::SharedMasks, cell, index) = cell
+@inline _weight_index(::IndependentMasks, cell, index) = index
+
+_spatial_shape(a) = (size(a, 1), size(a, 2))
+_spatial_length(a) = size(a, 1) * size(a, 2)
+
+abstract type AbstractDerivedOperation end
+struct Product <: AbstractDerivedOperation end
+
+struct DerivedVariable
+    operation::AbstractDerivedOperation
+    inputs::Vector{String}
+end
 
 """
     DataSourceConfig
@@ -40,6 +140,7 @@ Configuration loaded from a TOML/JSON file that defines a satellite data source.
 - `file_pattern`: Glob pattern with YYYY/MM/DD/DOY placeholders for finding input files
 - `folder`: Root folder for input data (may also contain YYYY/MM/DD placeholders)
 - `options`: Processing settings plus nested `[output]` storage and `[metadata]` selection tables
+- `derived`: Ordered mapping of additional outputs to per-observation operations
 """
 struct DataSourceConfig
     basic::Dict{String,String}
@@ -48,11 +149,19 @@ struct DataSourceConfig
     file_pattern::String
     folder::String
     options::Dict{String,Any}
+    derived::OrderedDict{String,DerivedVariable}
 end
 
-DataSourceConfig(basic::Dict{String,String}, grid_vars::OrderedDict{String,String},
-                 filters::Vector{FilterRule}, file_pattern::String, folder::String) =
-    DataSourceConfig(basic, grid_vars, filters, file_pattern, folder, Dict{String,Any}())
+DataSourceConfig(basic, grid_vars, filters, file_pattern, folder,
+                 options=Dict{String,Any}()) =
+    DataSourceConfig(basic, grid_vars, filters, file_pattern, folder, options,
+                     OrderedDict{String,DerivedVariable}())
+
+_output_variables(config::DataSourceConfig) = vcat(collect(keys(config.grid_vars)), collect(keys(config.derived)))
+
+# Output APIs also accept the name-to-path dictionaries used by existing callers.
+_output_names(vars::AbstractDict) = keys(vars)
+_output_names(names) = names
 
 # The output-grid geometry types (`AbstractGridSpec`, `RectangularGridSpec`,
 # `GridSpec` alias) and their dispatch interface live in `grid_spec.jl`. The

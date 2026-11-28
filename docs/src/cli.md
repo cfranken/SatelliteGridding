@@ -23,6 +23,7 @@ julia --project=. bin/grid.jl l2 [options]
 | Flag | Type | Default | Description |
 |:-----|:-----|:--------|:------------|
 | `--config`, `-c` | String | *required* | TOML/JSON configuration file |
+| `--file-list` | String | Config glob | JSON file with ordered input paths by UTC day |
 | `--outFile`, `-o` | String | `gridded_output.nc` | Output NetCDF filename |
 | `--latMin` | Float32 | -90 | Lower latitude bound |
 | `--latMax` | Float32 | 90 | Upper latitude bound |
@@ -42,16 +43,53 @@ julia --project=. bin/grid.jl l2 [options]
 | `--sample_step` | Int | 0 | Rolling mean: snapshot spacing in days (>0 enables rolling mode) |
 | `--window_days` | Int | 0 | Rolling mean: averaging half-width N in days (window = center ± N) |
 | `--nOversample` | Int | Automatic | Use `0` or omit for automatic sampling. Use 1 to 1024 for a fixed sub-pixel factor. |
+| `--variable-masks` | String | config or `shared` | Use `independent` for per-variable science masks and fractional weights |
 | `--footprint` | String | `quad` | Footprint geometry: `quad` or `circle` |
 | `--compSTD` | Flag | false | Compute standard deviation |
 | `--backend` | String | `sequential` | Compute backend: `sequential`, `cpu`, `cuda`, or `metal` |
 | `--geometry-precision` | String | Backend default | Spherical KA geometry precision, `float32` or `float64` |
 | `--accumulator-precision` | String | `float32` for tiled sequential and Metal, `float64` for sequential rolling, CUDA, and KA CPU | Precision for weights, sums, and deviations. On sequential runs it also sets the grid precision when supplied. Sequential rolling accumulates daily moments in Float64 and rejects an explicit `float32` request. Metal requires `float32`. |
 | `--keepGoing` | Flag | false | Continue after per-file processing errors |
+| `--zarrOut` | String | disabled | Additive Zarr v2 store for rectangular or cubed-sphere grids |
+| `--zarrMeta` | String | disabled | Dashboard metadata directory for shared-mask rectangular Zarr stores |
 | `--noProgress` | Flag | false | Don't draw progress bars. By default they're drawn only when stderr is a terminal |
 | `--quiet` | Flag | false | Suppress progress bars and run status messages |
 
 #### Examples
+
+Preserve finite SIF from either wavelength when the other wavelength is missing.
+
+```bash
+julia --project=. bin/grid.jl l2 --config product.toml --variable-masks independent \
+    --compSTD -o daily.nc
+```
+
+The flag overrides `[options] variable_masks`. Center, MODIS, and vegetation
+gridding require shared masks. See [variable masks](config.md#variable-masks)
+for output field names and statistics.
+
+Grid the exact files selected for each UTC day. Save the mapping in `inputs.json`.
+
+```json
+{"2021-06-20": ["/data/granule_b.nc", "/data/granule_a.nc"]}
+```
+
+```bash
+julia --project=. bin/grid.jl l2 --config product.toml --file-list inputs.json \
+    --startDate 2021-06-20 --stopDate 2021-06-20 --dDays 1 -o daily.nc
+```
+
+When `--file-list` is supplied, `filePattern` and `folder` can be omitted.
+Each file goes to its listed day, in the listed order. Unlisted days supply no
+observations. Missing or empty listed files fail the run
+even with `--keepGoing`. Relative paths resolve against the working directory.
+A file may appear only once in the whole mapping, because multi-day and rolling
+windows would otherwise count it twice; a granule that spans UTC midnight is
+listed under one day and all its soundings go to that day.
+
+Input files are resolved once, for all windows, before any output is written.
+With a glob pattern, granules that arrive while a long run is in progress are
+therefore not picked up; rerun the affected windows.
 
 Global TROPOMI SIF at 0.5° / 8-day composites:
 ```bash
@@ -154,6 +192,7 @@ julia --project=. bin/grid.jl center [options]
 | Flag | Type | Default | Description |
 |:-----|:-----|:--------|:------------|
 | `--config`, `-c` | String | *required* | TOML/JSON configuration file |
+| `--file-list` | String | Config glob | JSON file with ordered input paths by UTC day |
 | `--outFile`, `-o` | String | `gridded_output.nc` | Output NetCDF filename |
 | `--latMin` | Float32 | -90 | Lower latitude bound |
 | `--latMax` | Float32 | 90 | Upper latitude bound |
@@ -215,7 +254,7 @@ the output settings in the [exact-archive recipe](healpix.md#exact-archive-recip
 For L2 NetCDF, request the optional overlap fields with
 [`output.statistics`](config.md#netcdf-storage-and-provenance).
 
-Tagged archives use their explicit standard deviation links. An untagged
+Tagged archives use their explicit standard deviation and weight links. An untagged
 `<name>` and `<name>_std` pair raises an error by default before any output
 is created. Pass `--legacy-std by_name` for a legacy archive with complete,
 disjoint population standard deviation pairs, or `--legacy-std none` to

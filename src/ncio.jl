@@ -80,7 +80,8 @@ _looks_like_hdf4(path::AbstractString) = endswith(lowercase(path), ".hdf")
 """
     read_array_from_file(path, variable)
 
-Read a variable while preserving its native dimensionality.
+Read a general-purpose array while preserving its dimensionality and the
+reader's native decoding. Gridding applies its numeric storage rules separately.
 """
 function read_array_from_file(path::String, variable::String)
     _read_with_fallback(path, "variable '$variable'", () -> read_system_netcdf_variable(path, variable)) do ds
@@ -112,62 +113,148 @@ end
 # Science inputs must honor CF packing and missing-value attributes. The public
 # read_nc_variable helper retains its raw-read semantics for existing callers.
 function _read_l2_values(dataset, path::String, ::Type{T}) where {T}
-    _convert_l2_values(vec(_read_nc_array(dataset, path)), T)
+    _convert_l2_values(vec(_read_numeric_array(dataset, path)), T)
 end
 
 _convert_l2_values(data::AbstractVector{T}, ::Type{T}) where {T<:AbstractFloat} = data
-_convert_l2_values(data, ::Type{T}) where {T} = map(x -> ismissing(x) ? T(NaN) : T(x), data)
+_convert_l2_values(data, ::Type{T}) where {T} = map(T, data)
 
-# Preserve the original coordinate values and precision for unpacked data.
-function _mask_geolocation_missing(raw::Vector{T}, is_missing) where {T<:AbstractFloat}
-    replace!(x -> is_missing(x) ? T(NaN) : x, raw)
+_read_numeric_array(dataset, path::String) = _read_numeric_array(_nc_variable(dataset, path))
+
+@static if isdefined(NCDatasets, :nc_inq_format_extended)
+    _nc_is_hdf4(ncid) = first(NCDatasets.nc_inq_format_extended(ncid)) == _NC_FORMATX_NC_HDF4
+else
+    # Some supported NCDatasets releases lack the extended-format wrapper.
+    function _nc_is_hdf4(ncid)
+        format = Ref{Cint}()
+        NCDatasets.check(ccall((:nc_inq_format_extended, NCDatasets.libnetcdf), Cint,
+                               (Cint, Ref{Cint}, Ptr{Cint}), ncid, format, C_NULL))
+        format[] == _NC_FORMATX_NC_HDF4
+    end
 end
 
-function _mask_geolocation_missing(raw::Vector{T}, is_missing) where {T<:Integer}
-    any(is_missing, raw) || return raw
-    # Keep valid unpacked integers as integers so they participate in arithmetic
-    # with the same precision as in a file without any missing coordinates.
-    masked = Vector{Union{T,Float64}}(undef, length(raw))
-    @inbounds for i in eachindex(raw)
-        masked[i] = is_missing(raw[i]) ? NaN : raw[i]
-    end
-    return masked
+_read_numeric_array(var, decode=_decode_nc_storage) =
+    _read_numeric_array(var, decode, _nc_is_hdf4(var.var.ds.ncid))
+
+function _read_numeric_array(var, decode, hdf4, layout=identity)
+    raw = _read_full_array(var.var)
+    _decode_numeric_storage(decode, raw isa Number ? fill(raw) : layout(raw),
+                            name -> get(var.attrib, name, nothing),
+                            () -> first(NCDatasets.fillmode(var.var)), hdf4)
 end
 
-_decode_geolocation(raw::Vector, is_missing, ::Nothing, ::Nothing) =
-    _mask_geolocation_missing(raw, is_missing)
+_hdf4_sds_order(raw) = ndims(raw) > 1 ? permutedims(raw, reverse(ntuple(identity, ndims(raw)))) : raw
 
-function _decode_geolocation(raw::Vector{T}, is_missing, scale, offset) where {T}
-    scale_type = isnothing(scale) ? T : typeof(scale)
-    offset_type = isnothing(offset) ? T : typeof(offset)
-    decoded_type = float(promote_type(T, scale_type, offset_type))
-    return map(raw) do x
-        is_missing(x) && return decoded_type(NaN)
-        scaled = isnothing(scale) ? x : x * scale
-        decoded_type(isnothing(offset) ? scaled : scaled + offset)
+_matches_storage_code(x, code) = (code isa AbstractFloat && isnan(code)) ? isnan(x) : x == code
+_is_storage_missing(x, fill, missing_values) =
+    _matches_storage_code(x, fill) || any(code -> _matches_storage_code(x, code), missing_values)
+
+function _storage_fill(::Type{T}, attribute, no_fill, hdf4) where {T}
+    declared = attribute("_FillValue")
+    declared === nothing && !hdf4 && T <: Union{Float32,Float64} && !no_fill() &&
+        return NCDatasets.fillvalue(T)
+    declared
+end
+
+_unsigned_storage(raw, attribute) = raw
+function _unsigned_storage(raw::AbstractArray{T}, attribute) where {T<:Signed}
+    flag = attribute("_Unsigned")
+    flag isa AbstractString && lowercase(strip(flag)) == "true" ? reinterpret(unsigned(T), raw) : raw
+end
+
+_unsigned_code(::Type, code) = code
+function _unsigned_code(::Type{T}, code::Signed) where {T<:Unsigned}
+    typemin(signed(T)) <= code < 0 ? reinterpret(T, signed(T)(code)) : code
+end
+
+_storage_missing_values(::Nothing) = ()
+_storage_missing_values(code::Number) = (code,)
+_storage_missing_values(codes) = codes
+
+function _decode_numeric_storage(decode, raw, attribute, no_fill, hdf4)
+    fill = _storage_fill(eltype(raw), attribute, no_fill, hdf4)
+    missing_values = _storage_missing_values(attribute("missing_value"))
+    data = _unsigned_storage(raw, attribute)
+    scale = hdf4 ? nothing : attribute("scale_factor")
+    offset = hdf4 ? nothing : attribute("add_offset")
+    # Sentinels follow the storage reinterpretation only when `_Unsigned` applied
+    # it; a native unsigned variable keeps its declared codes as they are.
+    code(c) = eltype(data) === eltype(raw) ? c : _unsigned_code(eltype(data), c)
+    # HDF4 MODIS recipes supply their own calibration and raw validity bounds.
+    decode(data, code(fill), map(code, missing_values), scale, offset)
+end
+
+function _decode_nc_storage(raw, fill, missing_values, ::Nothing, ::Nothing)
+    _mask_nc_storage(raw, fill, missing_values)
+end
+
+function _decode_nc_storage(raw, fill, missing_values, scale, offset)
+    _unpack_nc_storage(raw, fill, missing_values, scale, offset, _packing_type(raw, scale, offset))
+end
+
+function _packing_type(raw, scale, offset)
+    T = eltype(raw)
+    S = scale === nothing ? T : typeof(scale)
+    O = offset === nothing ? T : typeof(offset)
+    float(promote_type(T, S, O))
+end
+
+function _mask_nc_storage(raw::AbstractArray{T}, fill, missing_values) where {T<:AbstractFloat}
+    replace!(x -> _is_storage_missing(x, fill, missing_values) ? T(NaN) : x, raw)
+end
+
+function _mask_nc_storage(raw::AbstractArray{T}, fill, missing_values) where {T<:Integer}
+    fill === nothing && isempty(missing_values) && return raw
+    _unpack_nc_storage(raw, fill, missing_values, nothing, nothing, Float64)
+end
+
+@inline function _unpacked_value(x, scale, offset, ::Type{T}) where {T}
+    scaled = scale === nothing ? T(x) : T(x) * T(scale)
+    offset === nothing ? scaled : scaled + T(offset)
+end
+
+function _unpack_nc_storage(raw, fill, missing_values, scale, offset, ::Type{T}) where {T}
+    decoded = similar(raw, T)
+    @inbounds for i in eachindex(raw, decoded)
+        x = raw[i]
+        decoded[i] = _is_storage_missing(x, fill, missing_values) ? T(NaN) :
+                     _unpacked_value(x, scale, offset, T)
     end
+    decoded
+end
+
+function _read_numeric_arrays_from_file(path, variables, filters=FilterRule[])
+    fallback = () -> _system_netcdf_with_open(path) do ds
+        hdf4 = _system_netcdf_is_hdf4(ds)
+        layout = hdf4 ? _reshape_c_order : _reshape_netcdf_order
+        read_array(name, decode) = _read_system_netcdf_var(ds, name, layout) do raw, attribute, no_fill
+            _decode_numeric_storage(decode, raw, attribute, no_fill, hdf4)
+        end
+        _read_numeric_inputs(read_array, variables, filters)
+    end
+    _read_with_fallback(path, "variables", fallback) do ds
+        hdf4 = _nc_is_hdf4(ds.ncid)
+        layout = hdf4 ? _hdf4_sds_order : identity
+        read_array(name, decode) = _read_numeric_array(_nc_variable(ds, name), decode, hdf4, layout)
+        _read_numeric_inputs(read_array, variables, filters)
+    end
+end
+
+function _read_numeric_inputs(read_array, variables, filters)
+    (Any[read_array(name, _decode_nc_storage) for name in variables],
+     Any[read_array(rule.variable, _quality_decoder(rule)) for rule in filters])
 end
 
 """
     _read_l2_geolocation(dataset, path; bounds=false)
 
 Read L2 coordinates in physical degrees, masking storage fill and missing
-codes before applying any CF scale factor or offset. With no declared
-`_FillValue`, use the NetCDF default for the storage type. Unpacked floating
-point coordinates keep their original precision.
+codes before applying any CF scale factor or offset. Unpacked floating-point
+coordinates keep their storage precision.
 """
 function _read_l2_geolocation(dataset, path::String; bounds::Bool=false)
     var = _nc_variable(dataset, path)
-    stored = var.var[:]
-    raw = stored isa Number ? [stored] : vec(stored)
-    fill = get(var.attrib, "_FillValue", NCDatasets.fillvalue(eltype(raw)))
-    missing_values = get(var.attrib, "missing_value", ())
-    scale = get(var.attrib, "scale_factor", nothing)
-    offset = get(var.attrib, "add_offset", nothing)
-    # NaN already represents invalid coordinates. Numeric equality also
-    # masks both signed-zero representations of a zero fill code.
-    is_missing(x) = x == fill || any(==(x), missing_values)
-    data = _decode_geolocation(raw, is_missing, scale, offset)
+    data = vec(_read_numeric_array(var))
     return bounds ? _read_bounds(var, data) : data
 end
 
@@ -226,20 +313,20 @@ The global `command` and `filters` attributes record the invocation and configur
 quality-filter rules when provided.
 """
 function create_output_dataset(outfile::String, spec::AbstractGridSpec,
-                               n_times::Int, grid_vars::OrderedDict{String,String},
+                               n_times::Int, grid_vars,
                                compute_std::Bool;
                                window_bounds::Bool=false,
                                time_long_name::AbstractString="Time (UTC), start of interval",
                                command::Union{Nothing,String}=nothing,
                                filters::Vector{FilterRule}=FilterRule[],
                                output_options::NetCDFOptions=NetCDFOptions(),
-                               vegetation_names::Tuple{Vararg{String}}=())
+                               vegetation_names::Tuple{Vararg{String}}=(),
+                               variable_masks::AbstractVariableMasks=SharedMasks())
+    variables = _output_names(grid_vars)
     T = typeof(output_options.fill_value)
     storage = _storage_kwargs(output_options, spec)
-    for name in output_options.statistics
-        haskey(grid_vars, string(name)) &&
-            throw(ArgumentError("Grid variable '$name' conflicts with output.statistics"))
-    end
+    _validate_weight_names(variable_masks, variables, compute_std, output_options.statistics,
+                           ("time", "window_start", "window_end", _coordinate_names(spec)...))
     _with_output_setup(outfile) do ds
         write_coordinates!(ds, spec)
         # Unlimited time supports concatenation with ncrcat. Placeholder times
@@ -251,6 +338,7 @@ function create_output_dataset(outfile::String, spec::AbstractGridSpec,
         window_bounds && _define_window_bounds!(ds, n_times)
         ds.attrib["title"] = _output_title(spec)
         ds.attrib["created_with"] = "SatelliteGridding.jl"
+        ds.attrib["variable_masks"] = _mask_policy_name(variable_masks)
         _set_provenance_attributes!(ds, command, filters)
         if spec isa HEALPixGridSpec
             ds.attrib["significant_digits_mean"] = _rounding_attribute(T, output_options.significant_digits_mean)
@@ -271,26 +359,18 @@ function create_output_dataset(outfile::String, spec::AbstractGridSpec,
         ])
         mean_attributes = vcat(attributes, [_STATISTIC_ROLE => "mean"])
         nc_vars = Dict{String,Any}()
-        for key in keys(grid_vars)
+        for key in variables
             std_key = key * _STD_SUFFIX
             attrs = compute_std ? vcat(mean_attributes, [_STATISTIC_STD => std_key]) : mean_attributes
-            nc_vars[key] = defVar(ds, key, T, dims; storage..., attrib=attrs)
+            links = _weight_links(variable_masks, key, output_options.statistics)
+            nc_vars[key] = defVar(ds, key, T, dims; storage..., attrib=vcat(attrs, links))
             if compute_std
                 nc_vars[std_key] = defVar(ds, std_key, T, dims; storage...,
-                                         attrib=vcat(std_attributes, [_STATISTIC_MEAN => key]))
+                                         attrib=vcat(std_attributes, [_STATISTIC_MEAN => key], links))
             end
         end
-        weight_attributes = vcat(["units" => "1", "long_name" => _weight_long_name(spec)], attributes)
-        push!(weight_attributes, _STATISTIC_ROLE => "weight_sum")
-        nc_vars["n"] = defVar(ds, "n", T, dims; storage..., fillvalue=T(_NETCDF_WEIGHT_FILL),
-            attrib=weight_attributes)
-        for name in output_options.statistics
-            statistic = Val(name)
-            S = _overlap_type(T, statistic)
-            nc_vars[string(name)] = defVar(ds, string(name), S, dims; storage..., fillvalue=S(-1),
-                attrib=vcat(attributes, ["units" => "1", "long_name" => _overlap_long_name(statistic),
-                                         "comment" => _overlap_comment(statistic), _STATISTIC_ROLE => string(name)]))
-        end
+        _define_weight_fields!(ds, nc_vars, variable_masks, variables,
+                               output_options.statistics, spec, T, dims, storage, attributes)
         for name in vegetation_names
             nc_vars[name] = defVar(ds, name, T, dims; storage...)
         end
@@ -301,7 +381,84 @@ end
 const _STATISTIC_ROLE = "satellitegridding_role"
 const _STATISTIC_MEAN = "satellitegridding_mean"
 const _STATISTIC_STD = "satellitegridding_std"
+const _STATISTIC_WEIGHT = "satellitegridding_weight"
 const _STD_SUFFIX = "_std"
+
+_coordinate_names(::AbstractGridSpec) = ()
+_coordinate_names(::RectangularGridSpec) = ("lat", "lon")
+_coordinate_names(::CubedSphereGridSpec) =
+    ("Xdim", "Ydim", "nf", "lons", "lats", "corner_lons", "corner_lats", "cell_area", "cubed_sphere")
+_coordinate_names(::HEALPixGridSpec) = ("cell_ids", "lat", "lon", "lat_bounds", "lon_bounds", "healpix", "cell_area")
+
+_weight_name(::SharedMasks, key) = "n"
+_weight_name(::IndependentMasks, key) = "n_" * key
+_overlap_name(::SharedMasks, name, key) = string(name)
+_overlap_name(::IndependentMasks, name, key) = string(name, "_", key)
+
+_weight_links(::SharedMasks, key, statistics) = Pair{String,String}[]
+function _weight_links(masks::IndependentMasks, key, statistics)
+    weight = _weight_name(masks, key)
+    ancillary = join((weight, (_overlap_name(masks, name, key) for name in statistics)...), " ")
+    [_STATISTIC_WEIGHT => weight, "ancillary_variables" => ancillary]
+end
+
+function _validate_weight_names(::SharedMasks, variables, compute_std, statistics, reserved)
+    for name in statistics
+        string(name) in variables &&
+            throw(ArgumentError("Grid variable '$name' conflicts with output.statistics"))
+    end
+    nothing
+end
+
+function _validate_weight_names(masks::IndependentMasks, variables, compute_std, statistics, reserved)
+    names = Set(reserved)
+    for key in variables
+        science = compute_std ? (key, key * _STD_SUFFIX) : (key,)
+        generated = (_weight_name(masks, key), (_overlap_name(masks, name, key) for name in statistics)...)
+        for name in (science..., generated...)
+            name in names && throw(ArgumentError("Output variable name '$name' is already used"))
+            push!(names, name)
+        end
+    end
+    nothing
+end
+
+function _define_weight_fields!(ds, nc_vars, masks::SharedMasks, keys, statistics, args...)
+    _define_weight_group!(ds, nc_vars, masks, nothing, statistics, args...)
+end
+
+function _define_weight_fields!(ds, nc_vars, masks::IndependentMasks, keys, statistics, args...)
+    for key in keys
+        _define_weight_group!(ds, nc_vars, masks, key, statistics, args...)
+    end
+    nothing
+end
+
+function _define_weight_group!(ds, nc_vars, masks, key, statistics, spec, T, dims, storage, attributes)
+    weight = _weight_name(masks, key)
+    nc_vars[weight] = defVar(ds, weight, T, dims; storage..., fillvalue=T(_NETCDF_WEIGHT_FILL),
+                             attrib=_weight_attributes(spec, masks, attributes))
+    for name in statistics
+        output = _overlap_name(masks, name, key)
+        S = _overlap_type(T, Val(name))
+        nc_vars[output] = defVar(ds, output, S, dims; storage..., fillvalue=S(_NETCDF_WEIGHT_FILL),
+                                 attrib=vcat(attributes, _overlap_attributes(masks, name, weight)))
+    end
+    nothing
+end
+
+_weight_attributes(spec, masks, attributes) =
+    ["units" => "1", "long_name" => _weight_long_name(spec, masks), attributes..., _STATISTIC_ROLE => "weight_sum"]
+
+_overlap_weight_link(::SharedMasks, weight) = Pair{String,String}[]
+_overlap_weight_link(::IndependentMasks, weight) = [_STATISTIC_WEIGHT => weight]
+
+function _overlap_attributes(masks, name, weight)
+    statistic = Val(name)
+    ["units" => "1", "long_name" => _overlap_long_name(statistic),
+     "comment" => _overlap_comment(statistic), _STATISTIC_ROLE => string(name),
+     _overlap_weight_link(masks, weight)...]
+end
 
 _rounding_attribute(T, digits) = string(something(_output_digits(T, digits), "none"))
 
@@ -324,12 +481,13 @@ _output_title(::CubedSphereGridSpec) = "Gridded satellite data (cubed sphere)"
 _output_title(::HEALPixGridSpec) = "Gridded satellite data (HEALPix)"
 _payload_attributes(::AbstractGridSpec) = Pair{String,String}[]
 _payload_attributes(::CubedSphereGridSpec) =
-    ["coordinates" => "lons lats", "grid_mapping" => "cubed_sphere"]
+    ["coordinates" => "lons lats", "grid_mapping" => "cubed_sphere", "cell_measures" => "area: cell_area"]
 _payload_attributes(::HEALPixGridSpec) =
     ["coordinates" => "lat lon cell_ids", "grid_mapping" => "healpix"]
 
-_weight_long_name(::AbstractGridSpec) = "Number of pixels in average"
-_weight_long_name(::HEALPixGridSpec) = "Sum of fractional footprint overlap weights"
+_weight_long_name(::AbstractGridSpec, ::SharedMasks) = "Number of pixels in average"
+_weight_long_name(::HEALPixGridSpec, ::SharedMasks) = "Sum of fractional footprint overlap weights"
+_weight_long_name(::AbstractGridSpec, ::IndependentMasks) = "Sum of fractional footprint overlap weights"
 
 function _set_provenance_attributes!(ds, command::Union{Nothing,String},
                                      filters::Vector{FilterRule})
@@ -344,16 +502,118 @@ end
 
 function _format_filter_rule(rule::FilterRule)
     if rule.op === :between
-        "$(rule.variable): $(rule.lo) < x < $(rule.hi)"
+        lo = rule.lower.inclusive ? "<=" : "<"
+        hi = rule.upper.inclusive ? "<=" : "<"
+        "$(rule.variable): $(rule.lo) $lo x $hi $(rule.hi)"
     else
-        operator = rule.op === :lt ? "<" : rule.op === :gt ? ">" : "=="
+        operator = _FILTER_OPERATOR_TEXT[rule.op]
         "$(rule.variable): x $operator $(rule.lo)"
     end
 end
 
+function _capture_variable_attributes!(nc_vars, dataset, config, metadata)
+    settings = get(config.options, "metadata", Dict())
+    attributes = get(settings, "variable_attributes", DEFAULT_VARIABLE_ATTRIBUTES)
+    if metadata === nothing
+        nc_vars === nothing || copy_variable_attributes!(nc_vars, dataset, config.grid_vars; attributes)
+        return nothing
+    end
+    _capture_science_attributes!(metadata, dataset, config.grid_vars, attributes)
+    for (name, derived) in config.derived
+        attrs = get!(Dict{String,Any}, metadata.variable_attributes, name)
+        units = _derived_units(derived.operation,
+                               [_optional_attribute(dataset, path, "units") for path in derived.inputs])
+        units === nothing || get!(attrs, "units", units)
+        "long_name" in attributes &&
+            get!(attrs, "long_name", _derived_long_name(derived.operation, derived.inputs))
+        isempty(attrs) && delete!(metadata.variable_attributes, name)
+    end
+    _apply_variable_attributes!(nc_vars, metadata)
+end
+
+function _optional_attribute(dataset, path, attr)
+    try
+        string(read_nc_attribute(dataset, path, attr))
+    catch
+        nothing # Attribute metadata is optional, even for a file with no selected soundings.
+    end
+end
+
+# Unit strings that mark a dimensionless input; they drop out of a product's units.
+# OCO-2 Lite files label dimensionless fields (flags, correction factors) "n/a".
+const _DIMENSIONLESS_UNITS = ("1", "", "-", "none", "unitless", "dimensionless", "n/a")
+
+function _parse_derived_operation(::Val{:product}, name, spec)
+    all(k -> k in ("operation", "inputs"), keys(spec)) ||
+        throw(ArgumentError("derived.$name product accepts only operation and inputs"))
+    paths = get(spec, "inputs", nothing)
+    paths isa AbstractVector && length(paths) >= 2 &&
+        all(path -> path isa AbstractString && !isempty(strip(path)), paths) ||
+        throw(ArgumentError("derived.$name.inputs must contain at least two input variable paths"))
+    DerivedVariable(Product(), String.(paths))
+end
+
+# Default metadata of a derived field; `[metadata.overrides.<name>]` replaces it.
+_derived_long_name(::Product, inputs) = "product of " * join(inputs, " and ")
+
+function _derived_units(::Product, units)
+    any(isnothing, units) && return nothing # unknown when any input lacks units
+    dimensional = filter(u -> lowercase(strip(u)) ∉ _DIMENSIONLESS_UNITS, units)
+    isempty(dimensional) && return "1"
+    length(dimensional) == 1 && return strip(only(dimensional))
+    join((occursin('/', u) ? "(" * strip(u) * ")" : strip(u) for u in dimensional), " ")
+end
+
+function _capture_science_attributes!(metadata, dataset, grid_vars, attributes)
+    for (name, path) in grid_vars
+        for (key, value) in _source_science_attributes(dataset, path, attributes)
+            attrs = get!(Dict{String,Any}, metadata.variable_attributes, name)
+            get!(attrs, key, value)
+        end
+        # Standard deviations inherit units even when the mean's attribute selection omits them.
+        units = _optional_attribute(dataset, path, "units")
+        units === nothing || (metadata.source_units[name] = units)
+    end
+    nothing
+end
+
+function _source_science_attributes(dataset, path, attributes)
+    attrs = Dict{String,Any}()
+    try
+        source = _nc_variable(dataset, path).attrib
+        for key in attributes
+            key in _SOURCE_VARIABLE_REFERENCE_ATTRIBUTES && continue
+            haskey(source, key) && (attrs[key] = source[key])
+        end
+    catch
+        # Variable metadata is optional.
+    end
+    attrs
+end
+
+_apply_variable_attributes!(::Nothing, metadata) = nothing
+function _apply_variable_attributes!(nc_vars, metadata)
+    for (name, attrs) in metadata.variable_attributes, (key, value) in attrs
+        nc_vars[name].attrib[key] = value
+    end
+    for var in values(nc_vars)
+        get(var.attrib, _STATISTIC_ROLE, nothing) == "population_std" || continue
+        units = _standard_deviation_units(metadata, var.attrib[_STATISTIC_MEAN])
+        units === nothing || (var.attrib["units"] = units)
+    end
+    nothing
+end
+
+function _standard_deviation_units(metadata, name)
+    attrs = get(metadata.variable_attributes, name, nothing)
+    units = attrs === nothing ? nothing : get(attrs, "units", nothing)
+    units === nothing ? get(metadata.source_units, name, nothing) : units
+end
+
 const _SOURCE_VARIABLE_REFERENCE_ATTRIBUTES = (
+    _SOURCE_STORAGE_ATTRIBUTES...,
     "coordinates", "grid_mapping", "cell_measures", "bounds", "ancillary_variables", "formula_terms",
-    "geometry", "node_coordinates", "climatology", _STATISTIC_ROLE, _STATISTIC_MEAN, _STATISTIC_STD,
+    "geometry", "node_coordinates", "climatology", _STATISTIC_ROLE, _STATISTIC_MEAN, _STATISTIC_STD, _STATISTIC_WEIGHT,
 )
 
 """
@@ -366,12 +626,8 @@ it inherits the source units independently of the configured attribute list.
 function copy_variable_attributes!(nc_vars::Dict, dataset, grid_vars::OrderedDict{String,String};
                                    attributes=DEFAULT_VARIABLE_ATTRIBUTES)
     for (key, value) in grid_vars
-        for at in attributes
-            at in _SOURCE_VARIABLE_REFERENCE_ATTRIBUTES && continue
-            try
-                nc_vars[key].attrib[at] = read_nc_attribute(dataset, value, at)
-            catch
-            end
+        for (at, attr_value) in _source_science_attributes(dataset, value, attributes)
+            nc_vars[key].attrib[at] = attr_value
         end
         std_key = key * _STD_SUFFIX
         if haskey(nc_vars, std_key) && !haskey(grid_vars, std_key)

@@ -1,7 +1,7 @@
 const _COARSEN_DIMS = ("cell", "time")
 
 """
-    coarsen_healpix(input, output; levels=nothing, nside=nothing, legacy_std=:error)
+    coarsen_healpix(input, output; levels=nothing, nside=nothing, legacy_std=:error, allow_thresholded=false)
 
 Write a coarser NESTED HEALPix NetCDF from a SatelliteGridding archive.
 By default, coarsen one level. Specify the number of levels or the target
@@ -10,11 +10,16 @@ Float64 and write them unrounded. For equivalence with direct gridding,
 use a Float64 accumulator and unrounded Float64 output with a NaN fill
 value. Use the same geometry precision and fixed `n_oversample` in both runs.
 
-Tagged archives use their explicit statistic roles and links. For untagged
+Tagged archives use their explicit statistic roles and links, including each
+variable’s weight link for independent masks. For untagged
 archives with `<name>` and `<name>_std` pairs, the default `legacy_std=:error`
 requires an explicit choice. Use `:by_name` for complete, disjoint population
 standard deviation pairs or `:none` to treat all science fields as independent
 means. Untagged archives without pairs are coarsened as means.
+
+A source weight threshold can hide child moments while leaving their weights
+positive. Set `allow_thresholded=true` to accept missing parent moments in that
+case. The coarse archive does not inherit the threshold.
 
 Sum optional `sum_w2` and `n_soundings` across children. These sums
 underestimate squared weights and overcount soundings when a footprint
@@ -22,25 +27,29 @@ touches multiple descendants of the same parent.
 Do not use the summed statistics to estimate standard errors.
 """
 function coarsen_healpix(input::AbstractString, output::AbstractString;
-                         levels=nothing, nside=nothing, legacy_std=:error, command=nothing)
+                         levels=nothing, nside=nothing, legacy_std=:error,
+                         allow_thresholded::Bool=false, command=nothing)
     (abspath(input) == abspath(output) || Base.samefile(input, output)) &&
         throw(ArgumentError("HEALPix coarsening requires distinct input and output files"))
     Dataset(input) do src
         level = _coarsen_source_level(src)
+        thresholded = _coarsen_source_threshold(src) > _L2_MIN_WEIGHT
+        thresholded && !allow_thresholded &&
+            throw(ArgumentError("HEALPix archive uses a weight threshold. Pass allow_thresholded=true to accept missing parent moments"))
         levels = _coarsen_levels(level, levels, nside)
         previous_levels = get(src.attrib, "coarsen_levels", 0)
         previous_levels isa Integer && 0 <= previous_levels <= trailing_zeros(_HEALPIX_MAX_NSIDE) - level ||
             throw(ArgumentError("Invalid coarsen_levels in HEALPix archive"))
         spec = HEALPixGridSpec(nside=1 << (level - levels), T=Float64,
                                cell_bounds=haskey(src, "lon_bounds"))
-        weights, fields, stds, statistics = _coarsen_fields(src, legacy_std)
-        warning = _coarsen_precision_warning(src, weights, !isempty(stds))
+        groups, stds, statistics = _coarsen_fields(src, legacy_std)
+        warning = _coarsen_precision_warning(src, keys(groups), !isempty(stds))
         if !isempty(warning)
             @warn "HEALPix coarsening exactness is limited by the source archive: $warning. See the exact-archive recipe in docs/src/healpix.md."
         end
         Dataset(output, "c") do dst
             for (key, value) in pairs(src.attrib)
-                key == "coarsen_command" || (dst.attrib[key] = value)
+                key in ("coarsen_command", "min_weight", "min_count") || (dst.attrib[key] = value)
             end
             write_coordinates!(dst, spec)
             defDim(dst, "time", Inf)
@@ -71,8 +80,9 @@ function coarsen_healpix(input::AbstractString, output::AbstractString;
                 role = get(statistics, name, "")
                 T = role == "n_soundings" ? Int32 : Float64
                 # A valid parent mean can equal a finite child fill marker.
-                fillvalue = name == weights || !isempty(role) ? T(-1) : T(NaN)
-                if name == weights
+                is_weight = haskey(groups, name)
+                fillvalue = is_weight || !isempty(role) ? T(_NETCDF_WEIGHT_FILL) : T(NaN)
+                if is_weight
                     attrs[_STATISTIC_ROLE] = "weight_sum"
                 elseif haskey(mean_for_std, name)
                     attrs[_STATISTIC_ROLE] = "population_std"
@@ -90,12 +100,17 @@ function coarsen_healpix(input::AbstractString, output::AbstractString;
                 end
                 payload[name] = defVar(dst, name, T, _COARSEN_DIMS; storage..., fillvalue, attrib=attrs)
             end
-            _coarsen_payload!(src, payload, weights, fields, stds, keys(statistics),
-                              nside2npix(spec.nside), 1 << (2levels))
+            for (weight, group) in groups
+                _coarsen_payload!(src, payload, weight, group.fields, stds, group.stats,
+                                  nside2npix(spec.nside), 1 << (2levels))
+            end
         end
     end
     nothing
 end
+
+_coarsen_source_threshold(src) =
+    get(src.attrib, "min_weight", get(src.attrib, "min_count", _L2_MIN_WEIGHT))
 
 function _coarsen_source_level(src)
     haskey(src, "healpix") && haskey(src, "cell_ids") &&
@@ -131,7 +146,7 @@ function _coarsen_fields(src, legacy_std)
     tagged = false
     for name in keys(src)
         var = src[name]
-        has_links = any(attr -> haskey(var.attrib, attr), (_STATISTIC_ROLE, _STATISTIC_MEAN, _STATISTIC_STD))
+        has_links = any(attr -> haskey(var.attrib, attr), (_STATISTIC_ROLE, _STATISTIC_MEAN, _STATISTIC_STD, _STATISTIC_WEIGHT))
         if dimnames(var) == _COARSEN_DIMS
             push!(payload, name)
             tagged |= has_links
@@ -146,14 +161,17 @@ function _coarsen_fields(src, legacy_std)
 
     roles = Dict(name => get(src[name].attrib, _STATISTIC_ROLE, nothing) for name in payload)
     weights = [name for name in payload if roles[name] == "weight_sum"]
-    length(weights) == 1 || throw(ArgumentError("HEALPix archive must have one weight variable"))
-    fields = [name for name in payload if roles[name] == "mean"]
+    isempty(weights) && throw(ArgumentError("HEALPix archive must have a weight variable"))
+    groups = OrderedDict(weight => (fields=String[], stats=String[]) for weight in weights)
+    default_weight = length(weights) == 1 ? only(weights) : nothing
     stats = Dict(name => roles[name] for name in payload if roles[name] in _OVERLAP_STATISTICS)
     stds = Dict{String,String}()
     for name in payload
         role = roles[name]
         attrs = src[name].attrib
         if role == "mean"
+            weight = _coarsen_weight_link(src, name, groups, default_weight)
+            push!(groups[weight].fields, name)
             haskey(attrs, _STATISTIC_STD) || continue
             std = attrs[_STATISTIC_STD]
             get(roles, std, nothing) == "population_std" && get(src[std].attrib, _STATISTIC_MEAN, nothing) == name ||
@@ -163,11 +181,23 @@ function _coarsen_fields(src, legacy_std)
             mean = get(attrs, _STATISTIC_MEAN, nothing)
             get(roles, mean, nothing) == "mean" && get(src[mean].attrib, _STATISTIC_STD, nothing) == name ||
                 throw(ArgumentError("Invalid mean reference on HEALPix standard deviation '$name'"))
-        elseif role != "weight_sum" && role ∉ _OVERLAP_STATISTICS
+            weight = _coarsen_weight_link(src, name, groups, default_weight)
+            weight == _coarsen_weight_link(src, mean, groups, default_weight) ||
+                throw(ArgumentError("HEALPix standard deviation '$name' links to a different weight than its mean"))
+        elseif role in _OVERLAP_STATISTICS
+            weight = _coarsen_weight_link(src, name, groups, default_weight)
+            push!(groups[weight].stats, name)
+        elseif role != "weight_sum"
             throw(ArgumentError("Missing or unknown HEALPix statistic role '$role' on '$name'"))
         end
     end
-    only(weights), fields, stds, stats
+    groups, stds, stats
+end
+
+function _coarsen_weight_link(src, name, groups, default_weight)
+    weight = get(src[name].attrib, _STATISTIC_WEIGHT, default_weight)
+    haskey(groups, weight) || throw(ArgumentError("Invalid or missing weight link on HEALPix variable '$name'"))
+    weight
 end
 
 function _coarsen_untagged_fields(src, payload, legacy_std)
@@ -190,12 +220,13 @@ function _coarsen_untagged_fields(src, payload, legacy_std)
         end
     end
     fields = filter(name -> name ∉ values(stds), payload)
-    "n", fields, stds, Dict{String,String}()
+    OrderedDict("n" => (fields=fields, stats=String[])), stds, Dict{String,String}()
 end
 
 function _coarsen_precision_warning(src, weights, has_std)
     reasons = String.(split(get(src.attrib, "coarsen_precision_warning", ""), ", "; keepempty=false))
-    eltype(src[weights].var) === Float64 || push!(reasons, "Float32 output")
+    all(name -> eltype(src[name].var) === Float64, weights) || push!(reasons, "Float32 output")
+    _coarsen_source_threshold(src) > _L2_MIN_WEIGHT && push!(reasons, "weight threshold masking")
     precision = get(src.attrib, "accumulator_precision", "unknown")
     precision == "float32" && push!(reasons, "Float32 accumulation")
     precision == "unknown" && push!(reasons, "accumulator precision metadata is unavailable")

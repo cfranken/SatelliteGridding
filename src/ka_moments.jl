@@ -72,7 +72,16 @@ end
     nothing
 end
 
-@inline function _scatter_ka_cell!(sums, weights, bounds, values, reference,
+@inline function _scatter_ka_cell!(sums, weights, pass, values, reference, fp, cell, w, n_vars, atomic)
+    _scatter_ka_cell!(SharedMasks(), sums, weights, pass, values, reference, fp, cell, w, n_vars, atomic)
+end
+
+@inline function _scatter_ka_cell!(sums, weights, pass::NamedTuple{(:masks,:payload)},
+                                   values, reference, fp, cell, w, n_vars, atomic)
+    _scatter_ka_cell!(pass.masks, sums, weights, pass.payload, values, reference, fp, cell, w, n_vars, atomic)
+end
+
+@inline function _scatter_ka_cell!(masks::SharedMasks, sums, weights::AbstractMatrix, bounds::Union{Nothing,NamedTuple}, values, reference,
                                    footprint, cell, w, n_vars, atomic)
     A = eltype(weights)
     stride = length(weights)
@@ -88,9 +97,9 @@ end
     return nothing
 end
 
-@inline function _scatter_ka_cell!(sums, weights, pass::NamedTuple{(:bounds,:overlap)},
+@inline function _scatter_ka_cell!(masks::SharedMasks, sums, weights::AbstractMatrix, pass::NamedTuple{(:bounds,:overlap)},
                                    values, reference, fp, cell, w, n_vars, atomic)
-    _scatter_ka_cell!(sums, weights, pass.bounds, values, reference, fp, cell, w, n_vars, atomic)
+    _scatter_ka_cell!(masks, sums, weights, pass.bounds, values, reference, fp, cell, w, n_vars, atomic)
     _record_overlap!(pass.overlap, cell, w, atomic)
     nothing
 end
@@ -100,18 +109,42 @@ end
 @inline _add_ka_squared_deviation!(m2, index, w, delta, atomic) =
     _add_ka_cell!(m2, index, w * delta * delta, atomic)
 
-@inline function _scatter_ka_cell!(m2, weights, pass::Tuple, values, reference,
+@inline function _scatter_ka_cell!(masks::AbstractVariableMasks, m2, weights, pass::Tuple, values, reference,
                                    footprint, cell, w, n_vars, atomic)
     mean, residual = pass
     A = eltype(weights)
-    stride = length(weights)
+    stride = _spatial_length(weights)
     @inbounds for v in 1:n_vars
+        x = A(values[footprint, v])
+        _ka_value_is_present(masks, x) || continue
         index = cell + (v - 1) * stride
-        delta = A(values[footprint, v]) - mean[index]
+        delta = x - mean[index]
         _add_ka_cell!(residual, index, w * delta, atomic)
         _add_ka_squared_deviation!(m2, index, w, delta, atomic)
     end
     return nothing
+end
+
+@inline _ka_value_is_present(::SharedMasks, x) = true
+@inline _ka_value_is_present(::IndependentMasks, x) = !isnan(x)
+
+@inline _ka_bounds_overlap(bounds) = (bounds, nothing)
+@inline _ka_bounds_overlap(pass::NamedTuple{(:bounds,:overlap)}) = (pass.bounds, pass.overlap)
+
+@inline function _scatter_ka_cell!(masks::IndependentMasks, sums, weights::AbstractArray{A,3}, pass::Union{Nothing,NamedTuple},
+                                   values, reference, fp, cell, w, n_vars, atomic) where {A}
+    stride = _spatial_length(weights)
+    bounds, overlap = _ka_bounds_overlap(pass)
+    @inbounds for v in 1:n_vars
+        x = A(values[fp, v])
+        _ka_value_is_present(masks, x) || continue
+        index = cell + (v - 1) * stride
+        _add_ka_cell!(weights, index, w, atomic)
+        _add_ka_cell!(sums, index, w * (x - reference[v]), atomic)
+        _record_ka_bounds!(bounds, index, x, atomic)
+        _record_overlap!(overlap, index, w, atomic)
+    end
+    nothing
 end
 
 @inline function _scatter_ka_counts!(sums, weights, pass, values, reference, footprint,
@@ -144,31 +177,56 @@ end
     nothing
 end
 
-mutable struct _KAReference{A,D}
+mutable struct _KAReference{A,D,R}
     host::Vector{A}
     device::D
     values::Matrix{A}
     initialized::Bool
+    ready::R
 end
 
-function _KAReference(backend, ::Type{T}, n_vars) where {T}
-    host = Vector{T}(undef, n_vars)
+function _KAReference(backend, ::Type{T}, n_vars, masks=SharedMasks()) where {T}
+    host = zeros(T, n_vars)
     device = backend isa CPU ? host : KernelAbstractions.allocate(backend, T, size(host))
-    return _KAReference(host, device, Matrix{T}(undef, 0, 0), false)
+    return _KAReference(host, device, Matrix{T}(undef, 0, 0), false, _ka_reference_ready(masks, n_vars))
 end
 
-function _ka_batch_values!(backend, reference::_KAReference{A}, values) where {A}
+_ka_reference_ready(::SharedMasks, n_vars) = nothing
+_ka_reference_ready(::IndependentMasks, n_vars) = falses(n_vars)
+
+function _ka_batch_values!(backend, reference::_KAReference, values)
     host_values = _ka_host_values!(reference, values)
     device_values = _backend_input(backend, host_values)
-    if !reference.initialized
-        for v in axes(host_values, 2)
-            column = filter(isfinite, @view host_values[:, v])
-            reference.host[v] = isempty(column) ? zero(A) : median!(column)
-        end
+    if _set_ka_reference!(reference, host_values, reference.ready)
         reference.device === reference.host || copyto!(reference.device, reference.host)
         reference.initialized = true
     end
     device_values
+end
+
+function _set_ka_reference!(reference, values, ::Nothing)
+    reference.initialized && return false
+    for v in axes(values, 2)
+        reference.host[v] = _ka_reference_median(view(values, :, v))
+    end
+    true
+end
+
+function _set_ka_reference!(reference, values, ready::BitVector)
+    changed = false
+    for v in axes(values, 2)
+        ready[v] && continue
+        column = view(values, :, v)
+        all(isnan, column) && continue
+        reference.host[v] = _ka_reference_median(column)
+        changed = ready[v] = true
+    end
+    changed
+end
+
+function _ka_reference_median(column)
+    finite = filter(isfinite, column)
+    isempty(finite) ? zero(eltype(column)) : median!(finite)
 end
 
 _ka_host_values!(::_KAReference{A}, values::AbstractMatrix{A}) where {A} = values
@@ -203,17 +261,15 @@ end
     return isfinite(m) ? clamp(m, lo, hi) : m
 end
 
-@kernel function _finalize_ka_mean_ka!(sums, @Const(weights), @Const(reference), bounds)
+@kernel function _finalize_ka_mean_ka!(sums, @Const(weights), @Const(reference), bounds, masks)
     cell = @index(Global, Linear)
-    @inbounds begin
-        w = weights[cell]
+    stride = _spatial_length(weights)
+    @inbounds for v in axes(sums, 3)
+        index = cell + (v - 1) * stride
+        w = weights[_weight_index(masks, cell, index)]
         if w > zero(w)
-            stride = length(weights)
-            for v in axes(sums, 3)
-                index = cell + (v - 1) * stride
-                m = reference[v] + sums[index] / w
-                sums[index] = _bound_ka_mean(m, bounds, index)
-            end
+            m = reference[v] + sums[index] / w
+            sums[index] = _bound_ka_mean(m, bounds, index)
         end
     end
 end
@@ -223,10 +279,10 @@ end
 
 Convert shifted sums to absolute cell means in accumulator precision.
 """
-function _finalize_ka_mean!(backend, sums, weights, reference, bounds=nothing)
+function _finalize_ka_mean!(backend, sums, weights, reference, bounds, masks)
     reference.initialized || return nothing
     _finalize_ka_mean_ka!(backend, _KA_WORKGROUP_SIZE)(
-        sums, weights, reference.device, bounds; ndrange=length(weights))
+        sums, weights, reference.device, bounds, masks; ndrange=_spatial_length(weights))
     KernelAbstractions.synchronize(backend)
     return nothing
 end
@@ -277,50 +333,52 @@ end
 end
 
 @kernel function _correct_ka_moments_ka!(mean, m2, residual, @Const(weights),
-                                       @Const(reference), @Const(bounds), ::Val{Rolling}) where {Rolling}
+                                       @Const(reference), @Const(bounds), ::Val{Rolling}, masks) where {Rolling}
     cell = @index(Global, Linear)
-    @inbounds begin
-        w = weights[cell]
+    stride = _spatial_length(weights)
+    @inbounds for v in axes(mean, 3)
+        index = cell + (v - 1) * stride
+        w = weights[_weight_index(masks, cell, index)]
         if w > zero(w)
-            stride = length(weights)
-            for v in axes(mean, 3)
-                index = cell + (v - 1) * stride
-                r = residual[index]
-                shift = r / w
-                refined, base, correction = _refine_ka_mean(mean[index], shift, bounds, index)
-                _center_ka_m2!(m2, index, w, r, shift, refined)
-                if Rolling
-                    mean[index], residual[index] = _ka_mean_parts(base, correction, reference[v], bounds)
-                else
-                    mean[index] = refined
-                end
+            r = residual[index]
+            shift = r / w
+            refined, base, correction = _refine_ka_mean(mean[index], shift, bounds, index)
+            _center_ka_m2!(m2, index, w, r, shift, refined)
+            if Rolling
+                mean[index], residual[index] = _ka_mean_parts(base, correction, reference[v], bounds)
+            else
+                mean[index] = refined
             end
         end
     end
 end
 
 # Preserve non-finite variance as NaN until the output writer applies fill.
-function _finalize_centered_std!(m2, weights)
-    @inbounds for v in axes(m2, 3), j in axes(weights, 2), i in axes(weights, 1)
-        w = weights[i, j]
+function _finalize_centered_std!(m2, weights, masks)
+    stride = _spatial_length(weights)
+    @inbounds for v in axes(m2, 3), cell in 1:stride
+        i = cell + (v - 1) * stride
+        w = weights[_weight_index(masks, cell, i)]
         if w > zero(w)
-            variance = m2[i, j, v] / w
-            m2[i, j, v] = isfinite(w) && isfinite(variance) ?
+            variance = m2[i] / w
+            m2[i] = isfinite(w) && isfinite(variance) ?
                 sqrt(max(variance, zero(variance))) : oftype(w, NaN)
         end
     end
     return nothing
 end
 
-function _restore_ka_reference!(mean, weights, reference, correction=nothing)
+function _restore_ka_reference!(mean, weights, reference, masks, correction=nothing)
     reference.initialized || return nothing
-    @inbounds for v in axes(mean, 3), j in axes(weights, 2), i in axes(weights, 1)
-        weights[i, j] > 0 || continue
+    stride = _spatial_length(weights)
+    @inbounds for v in axes(mean, 3), cell in 1:stride
+        i = cell + (v - 1) * stride
+        weights[_weight_index(masks, cell, i)] > 0 || continue
         if correction === nothing
-            mean[i, j, v] += reference.host[v]
+            mean[i] += reference.host[v]
         else
-            absolute, roundoff = _two_sum(mean[i, j, v], reference.host[v])
-            mean[i, j, v] = absolute + (roundoff + correction[i, j, v])
+            absolute, roundoff = _two_sum(mean[i], reference.host[v])
+            mean[i] = absolute + (roundoff + correction[i])
         end
     end
     return nothing

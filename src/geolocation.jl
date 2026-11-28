@@ -284,21 +284,8 @@ function center_coordinates(provider::BasicVariableGeolocation,
     haskey(config.basic, "lat") && haskey(config.basic, "lon") ||
         error("center geolocation provider 'variables' requires basic.lat and basic.lon")
     lat, lon = config.basic["lat"], config.basic["lon"]
-    try
-        if !_looks_like_hdf4(filepath)
-            return Dataset(filepath) do ds
-                _read_nc_array(ds, lat), _read_nc_array(ds, lon)
-            end
-        else
-            return _system_netcdf_with_open(filepath) do ncid
-                _read_system_netcdf_var(ncid, lat), _read_system_netcdf_var(ncid, lon)
-            end
-        end
-    catch
-        # Retry independently to preserve CF decoding for any coordinate the
-        # Julia reader can read and report the first failing coordinate.
-        return read_array_from_file(filepath, lat), read_array_from_file(filepath, lon)
-    end
+    (lat_data, lon_data), _ = _read_numeric_arrays_from_file(filepath, (lat, lon))
+    lat_data, lon_data
 end
 
 function center_coordinates(provider::ModisMonolithicLUTGeolocation,

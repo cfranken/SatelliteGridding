@@ -1,8 +1,8 @@
 # Centered temporal windows and reusable daily moments.
 
 """Daily or window weight, centered M2, and mean with optional low-order correction."""
-struct DayMoments{T,M,C,S}
-    weights::Matrix{T}
+struct DayMoments{T,M,C,S,W}
+    weights::W
     mean::Array{T,3}
     m2::M
     correction::C
@@ -10,8 +10,8 @@ struct DayMoments{T,M,C,S}
 end
 
 """Mean-only KA windows can add shifted sums using the common run reference."""
-struct ShiftedSums{T,S}
-    weights::Matrix{T}
+struct ShiftedSums{T,S,W}
+    weights::W
     sums::Array{T,3}
     overlap::S
 end
@@ -20,20 +20,20 @@ _host_copy(a) = Array(a)
 _host_copy(::Nothing) = nothing
 _window_buffer(a) = Array{Float64}(undef, size(a))
 _window_buffer(::Nothing) = nothing
-_window_overlap_buffer(a::AbstractMatrix{Int32}) = Matrix{Int32}(undef, size(a))
+_window_overlap_buffer(a::AbstractArray{Int32}) = Array{Int32}(undef, size(a))
 _window_overlap_buffer(a) = _window_buffer(a)
 
 _day_moments_type(acc::WelfordAccumulator{T,M}) where {T,M} =
-    DayMoments{T,M,Nothing,_host_overlap_type(acc.overlap)}
+    DayMoments{T,M,Nothing,_host_overlap_type(acc.overlap),typeof(acc.weights)}
 _day_moments_type(acc::AbstractKAAccumulator) = _day_moments_type(acc.moments)
 _day_moments_type(acc::KAMoments{B,D,W,Nothing}) where {B,D,W} =
-    ShiftedSums{eltype(W),_host_overlap_type(acc.overlap)}
+    ShiftedSums{eltype(W),_host_overlap_type(acc.overlap),_host_array_type(W)}
 _day_moments_type(acc::KAMoments) =
-    _ka_day_moments_type(acc.replay, eltype(acc.weights), _host_overlap_type(acc.overlap))
-_ka_day_moments_type(::KAReplay{Nothing}, ::Type{T}, ::Type{S}) where {T,S} =
-    DayMoments{T,Nothing,Array{T,3},S}
-_ka_day_moments_type(::KAReplay, ::Type{T}, ::Type{S}) where {T,S} =
-    DayMoments{T,Array{T,3},Array{T,3},S}
+    _ka_day_moments_type(acc.replay, _host_array_type(typeof(acc.weights)), _host_overlap_type(acc.overlap))
+_ka_day_moments_type(::KAReplay{Nothing}, ::Type{W}, ::Type{S}) where {W,S} =
+    DayMoments{eltype(W),Nothing,Array{eltype(W),3},S,W}
+_ka_day_moments_type(::KAReplay, ::Type{W}, ::Type{S}) where {W,S} =
+    DayMoments{eltype(W),Array{eltype(W),3},Array{eltype(W),3},S,W}
 
 day_moments(acc::WelfordAccumulator) =
     DayMoments(copy(acc.weights), copy(acc.data), _host_copy(acc.m2), nothing, _map_overlap(Array, acc.overlap))
@@ -80,9 +80,8 @@ Grid each day in the centered window at most once and merge daily moments in
 calendar order. Days without files are cached as `nothing`. Because snapshot
 centers advance monotonically, evicted days are never needed again.
 """
-function _run_l2_schedule!(acc, ctx, time_spec, snapshots, ::Dates.Day)
-    (; config, run) = ctx
-    N = Dates.Day(time_spec.window_halfwidth_days)
+function _run_l2_schedule!(acc, ctx, snapshots, windows, ::Dates.Day)
+    (; run) = ctx
     window = _window_moments(acc)
     cache = Dict{Date,Union{Nothing,_day_moments_type(acc)}}()
     total = successful = 0
@@ -90,14 +89,13 @@ function _run_l2_schedule!(acc, ctx, time_spec, snapshots, ::Dates.Day)
     p_time = _progress_bar(length(snapshots), "Snapshots: ", run.progress)
     for (ct, c) in enumerate(snapshots)
         ProgressMeter.next!(p_time; showvalues=[(:Center, c)])
-        ws, we = c - N, c + N
-        days = ws:Dates.Day(1):we
+        ws, we = windows[ct]
+        days = _window_days(ws, we)
 
         # Grid any days in the window not already cached.
-        for dd in days
-            day = Date(dd)
+        for day in days
             haskey(cache, day) && continue
-            files = find_files_range(config.file_pattern, config.folder, dd, dd)
+            files = ctx.days[day]
             total += length(files)
             cache[day] = if !isempty(files)
                 p_files = _progress_bar(length(files), "  $day: ", run.progress)
@@ -110,22 +108,24 @@ function _run_l2_schedule!(acc, ctx, time_spec, snapshots, ::Dates.Day)
 
         # Merge the cached days in calendar order.
         reset!(window)
-        for dd in days
-            moments = cache[Date(dd)]
-            moments === nothing || _merge_day!(window, moments)
+        for day in days
+            moments = cache[day]
+            moments === nothing || _merge_day!(window, moments, run.masks)
         end
         _emit_l2_snapshot!(ctx, finish!(window, acc), ct, c, ws, we)
 
         # Evict days the next (later) snapshot will no longer touch.
         if ct < length(snapshots)
-            next_ws = snapshots[ct+1] - N
+            next_ws = first(windows[ct+1])
             filter!(entry -> DateTime(first(entry)) >= next_ws, cache)
         end
     end
     total, successful
 end
 
-function _merge_day!(win::ShiftedSums, day::ShiftedSums)
+function _merge_day!(win::ShiftedSums, day::ShiftedSums, masks=SharedMasks())
+    _check_mask_layout(masks, win.sums, win.weights)
+    _check_mask_layout(masks, day.sums, day.weights)
     win.weights .+= day.weights
     win.sums .+= day.sums
     _merge_overlap!(win.overlap, day.overlap)
@@ -133,28 +133,31 @@ function _merge_day!(win::ShiftedSums, day::ShiftedSums)
 end
 
 function finish!(win::ShiftedSums, acc::AbstractKAAccumulator)
-    @inbounds for cell in eachindex(win.weights)
-        _finalize_mean_cell!(win.sums, win.weights, cell, length(win.weights),
-                            size(win.sums, 3), 0.0)
+    masks = acc.moments.masks
+    stride = _spatial_length(win.weights)
+    @inbounds for v in axes(win.sums, 3), cell in 1:stride
+        i = cell + (v - 1) * stride
+        w = win.weights[_weight_index(masks, cell, i)]
+        w > 0 && (win.sums[i] /= w)
     end
-    _restore_ka_reference!(win.sums, win.weights, acc.moments.reference)
+    _restore_ka_reference!(win.sums, win.weights, acc.moments.reference, masks)
     win.sums, nothing, win.weights, win.overlap
 end
 
 _finalize_rolling_mean!(win, ::WelfordAccumulator) = nothing
 _finalize_rolling_mean!(win, acc::AbstractKAAccumulator) =
-    _finalize_rolling_ka_mean!(win, acc.moments.reference)
+    _finalize_rolling_ka_mean!(win, acc.moments.reference, acc.moments.masks)
 
-function _finalize_rolling_ka_mean!(win, ::_KAReference{Float32})
+function _finalize_rolling_ka_mean!(win, ::_KAReference{Float32}, masks)
     win.mean .+= win.correction
     nothing
 end
 
-_finalize_rolling_ka_mean!(win, reference::_KAReference{Float64}) =
-    _restore_ka_reference!(win.mean, win.weights, reference, win.correction)
+_finalize_rolling_ka_mean!(win, reference::_KAReference{Float64}, masks) =
+    _restore_ka_reference!(win.mean, win.weights, reference, masks, win.correction)
 
 function finish!(win::DayMoments, acc)
-    win.m2 === nothing || _finalize_centered_std!(win.m2, win.weights)
+    win.m2 === nothing || _finalize_centered_std!(win.m2, win.weights, _accumulator_masks(acc))
     _finalize_rolling_mean!(win, acc)
     win.mean, win.m2, win.weights, win.overlap
 end
@@ -178,14 +181,17 @@ end
 end
 
 # Chan's merge. Convert both parts of each mean before arithmetic.
-function _merge_day!(win::DayMoments{Float64}, day::DayMoments)
+function _merge_day!(win::DayMoments{Float64}, day::DayMoments, masks=SharedMasks())
+    _check_mask_layout(masks, win.mean, win.weights)
+    _check_mask_layout(masks, day.mean, day.weights)
     (; weights, mean, m2, correction) = win
-    stride = length(weights)
-    @inbounds for v in axes(mean, 3), cell in eachindex(weights, day.weights)
-        wb = Float64(day.weights[cell])
-        wb > 0 || continue
-        wa = weights[cell]
+    stride = _spatial_length(weights)
+    @inbounds for v in axes(mean, 3), cell in 1:stride
         i = cell + (v - 1) * stride
+        wi = _weight_index(masks, cell, i)
+        wb = Float64(day.weights[wi])
+        wb > 0 || continue
+        wa = weights[wi]
         if iszero(wa)
             mean[i] = day.mean[i]
             _set_moment!(m2, _moment_at(day.m2, i), i)

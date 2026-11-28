@@ -20,9 +20,11 @@ end
 _map_overlap(f, ::Nothing) = nothing
 _map_overlap(f, stats::NamedTuple) = map(f, stats)
 
+_host_array_type(::Type{<:AbstractArray{T,N}}) where {T,N} = Array{T,N}
+
 _host_overlap_type(::Nothing) = Nothing
 _host_overlap_type(stats::NamedTuple) =
-    NamedTuple{keys(stats),Tuple{map(a -> Matrix{eltype(a)}, values(stats))...}}
+    NamedTuple{keys(stats),Tuple{map(a -> _host_array_type(typeof(a)), values(stats))...}}
 
 @inline _record_overlap!(::Nothing, cell, w, atomic) = nothing
 @inline function _record_overlap!(stats::NamedTuple, cell, w, atomic)

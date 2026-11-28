@@ -45,6 +45,9 @@ can differ from the folded accumulator shape.
 """
 abstract type AbstractGridSpec{T<:AbstractFloat} end
 
+# Nominal spherical Earth radius in metres, shared by HEALPix and the cube.
+const _EARTH_RADIUS = 6.371e6
+
 """
     AbstractSphericalGridSpec{T} <: AbstractGridSpec{T}
 

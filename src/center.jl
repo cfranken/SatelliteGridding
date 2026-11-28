@@ -14,9 +14,12 @@ alongside missing science values.
 - `geo_table::Union{Nothing,String}=nothing`: Path to a legacy monolithic geolocation lookup table (NetCDF)
 - `geo_cache::Union{Nothing,String}=nothing`: Directory for generated per-tile MODIS geolocation cache
 - `geo_provider::Union{Symbol,String}=:auto`: `:auto`, `:variables`, `:lut`, or `:modis`
+- `variable_masks=nothing`: Use the config policy or override it with `SharedMasks()`.
+  Center gridding requires shared masks.
 - `veg_indices::Bool=false`: Compute vegetation indices (EVI, NDVI, NIRv, NDWI)
 - `verbose::Bool=true`: Log run status with `@info`.
 - `outfile::String="gridded_output.nc"`: Output file path
+- `input_source=nothing`: An input source or a day-to-files mapping. Defaults to the config glob.
 - `keep_going::Bool=false`: Continue after per-file errors. By default, the
   first file error stops the run.
 - `progress::Bool=stderr isa Base.TTY`: Draw progress bars (on stderr). By default they're
@@ -30,13 +33,21 @@ function grid_center(config::DataSourceConfig, grid_spec::AbstractGridSpec{T}, t
                      veg_indices::Bool=false,
                      compute_std::Bool=false,
                      outfile::String="gridded_output.nc",
+                     input_source=nothing,
+                     variable_masks=nothing,
                      keep_going::Bool=false,
                      progress::Bool=_default_progress(),
                      verbose::Bool=true,
                      command::Union{Nothing,String}=nothing) where {T}
+    _validate_center_masks(_variable_masks(config.options, variable_masks))
+    source = _resolve_input_source(config, input_source)
     _grid_center(config, grid_spec, time_spec; geo_table, geo_cache, geo_provider, veg_indices,
-                 compute_std, outfile, keep_going, progress, verbose, command)
+                 compute_std, outfile, source, keep_going, progress, verbose, command)
 end
+
+_validate_center_masks(::SharedMasks) = nothing
+_validate_center_masks(::IndependentMasks) =
+    throw(ArgumentError("Independent variable masks require L2 footprint gridding and are unsupported for center, MODIS, or vegetation gridding"))
 
 function _grid_center(config, spec, time_spec; kwargs...)
     error("Center-coordinate gridding requires a rectangular lat/lon grid. Got $(typeof(spec)).")
@@ -61,19 +72,24 @@ _center_cache(::ModisSinusoidalGeolocation) =
 
 function _grid_center(config, grid_spec::RectangularGridSpec{T}, time_spec;
                       geo_table, geo_cache, geo_provider, veg_indices, compute_std,
-                      outfile, keep_going, progress, verbose, command) where {T}
+                      outfile, source, keep_going, progress, verbose, command) where {T}
     output_options = _output_options(config.options)
     isempty(output_options.statistics) ||
         throw(ArgumentError("output.statistics requires L2 footprint gridding"))
-    metadata = InputMetadata(config)
+    variables = _output_variables(config)
     dates = collect(time_spec.start_date:time_spec.time_step:time_spec.stop_date)
     n_times = length(dates)
     n_lon = length(grid_spec.lon)
     n_lat = length(grid_spec.lat)
-    n_vars = length(config.grid_vars)
+    n_vars = length(variables)
 
     compute_std && error("grid_center does not support compute_std yet")
     is_rolling(time_spec) && error("Rolling-mean mode is not supported for center gridding yet; use the l2 command, or drop --sample_step.")
+
+    min_count = T(_center_min_count(config.options))
+    windows = [(d, d + time_spec.time_step - Dates.Day(1)) for d in dates]
+    days = _run_input_files(source, windows)
+    metadata = InputMetadata(config, source, days)
 
     # Extra variables for vegetation indices
     veg_names = veg_indices ? _VEGETATION_NAMES : ()
@@ -88,18 +104,19 @@ function _grid_center(config, grid_spec::RectangularGridSpec{T}, time_spec;
 
     ds_out = nothing
 
-    total_files = 0
     successful_files = Ref(0)
     failed_files = 0
 
     try
         open_geolocation!(provider)
         ds_out, nc_vars = create_output_dataset(outfile, grid_spec, n_times,
-                                                config.grid_vars, compute_std;
+                                                variables, compute_std;
                                                 command=command,
                                                 filters=config.filters,
                                                 output_options=output_options,
                                                 vegetation_names=veg_names)
+        ds_out.attrib["min_count"] = min_count
+        _apply_variable_attributes!(nc_vars, metadata)
 
         grid_data = zeros(T, n_lon, n_lat, n_total)
         grid_weights = zeros(T, n_lon, n_lat)
@@ -120,10 +137,7 @@ function _grid_center(config, grid_spec::RectangularGridSpec{T}, time_spec;
         for (ct, d) in enumerate(dates)
             ProgressMeter.next!(p_time; showvalues=[(:Time, d)])
 
-            end_date = d + time_spec.time_step - Dates.Day(1)
-            files = find_files_range(config.file_pattern, config.folder, d, end_date)
-            files = sort_files_for_provider(provider, files)
-            total_files += length(files)
+            files = _center_input_files(source, provider, _window_files(days, windows[ct]...))
 
             p_files = _progress_bar(length(files), "  Files: ", progress)
 
@@ -141,15 +155,13 @@ function _grid_center(config, grid_spec::RectangularGridSpec{T}, time_spec;
             end
 
             # Write output for this time step
-            min_count = T(get(config.options, "min_count", 5))
-            _write_center_time_slice!(ds_out, nc_vars, config.grid_vars, veg_names, output_options,
+            _write_center_time_slice!(ds_out, nc_vars, variables, veg_names, output_options,
                                       grid_data, grid_weights, ct, d, min_count)
 
             fill!(grid_data, zero(T))
             fill!(grid_weights, zero(T))
         end
 
-        total_files > 0 || error("No input files matched pattern '$(config.file_pattern)' in folder '$(config.folder)'")
         successful_files[] > 0 || error("No input files were successfully processed; failed files: $failed_files")
     finally
         try
@@ -162,6 +174,9 @@ function _grid_center(config, grid_spec::RectangularGridSpec{T}, time_spec;
     verbose && @info "Output written to: $outfile"
     nothing
 end
+
+_center_input_files(source, provider, files) = files
+_center_input_files(source::PatternInputSource, provider, files) = sort_files_for_provider(provider, files)
 
 function _process_center_file!(grid_data, grid_weights, work, filepath, progress)
     (; config, grid_spec, provider, cache, veg_indices, nc_vars, metadata,
@@ -194,8 +209,7 @@ function _process_center_file!(grid_data, grid_weights, work, filepath, progress
         Dataset(filepath) do fin
             _capture_input_metadata!(metadata, fin)
             if copy_attributes[]
-                copy_variable_attributes!(nc_vars, fin, config.grid_vars;
-                    attributes=get(metadata.settings, "variable_attributes", DEFAULT_VARIABLE_ATTRIBUTES))
+                _capture_variable_attributes!(nc_vars, fin, config, metadata)
                 copy_attributes[] = false
             end
         end
@@ -237,8 +251,9 @@ function _center_values(filepath::String, config::DataSourceConfig,
                         idx, veg_indices::Bool, ::Type{T}) where {T}
     n_pixels = length(idx)
     n_vars = length(config.grid_vars)
+    n_outputs = n_vars + length(config.derived)
     n_veg = veg_indices ? length(_VEGETATION_NAMES) : 0
-    values = Matrix{T}(undef, n_pixels, n_vars + n_veg)
+    values = Matrix{T}(undef, n_pixels, n_outputs + n_veg)
     valid = trues(n_pixels)
 
     scale::T = T(get(config.options, "scale_factor", 1.0))
@@ -248,8 +263,11 @@ function _center_values(filepath::String, config::DataSourceConfig,
     valid_max = get(config.options, "valid_max", nothing)
     transpose_data::Bool = Bool(get(config.options, "transpose_data", false))
 
-    varpaths = [varpath for (_, varpath) in config.grid_vars]
-    arrays = read_arrays_from_file(filepath, vcat(varpaths, [r.variable for r in config.filters]))
+    varpaths = collect(Base.values(config.grid_vars))
+    for derived in Base.values(config.derived), path in derived.inputs
+        path in varpaths || push!(varpaths, path)
+    end
+    arrays, quality = _read_numeric_arrays_from_file(filepath, varpaths, config.filters)
     for co in 1:n_vars
         # Function-barrier on `data` so the per-pixel inner loop specializes on
         # the array element type instead of dispatching dynamically per call.
@@ -258,12 +276,22 @@ function _center_values(filepath::String, config::DataSourceConfig,
                              transpose_data)
     end
 
-    for (j, rule) in enumerate(config.filters)
-        data = arrays[n_vars + j]
-        for (i, ci) in enumerate(idx)
-            raw = _center_data_value(data, ci, transpose_data)
-            valid[i] &= _passes_quality_filter(raw, rule)
+    if !isempty(config.derived)
+        path_columns = Dict(path => i for (i, path) in enumerate(varpaths))
+        scratch = Matrix{T}(undef, n_pixels, 1)
+        function read_input(path)
+            column = path_columns[path]
+            column <= n_vars && return view(values, :, column)
+            _fill_center_column!(scratch, valid, idx, arrays[column], 1,
+                                 scale, offset, fill_value, valid_min, valid_max, transpose_data)
+            view(scratch, :, 1)
         end
+        _fill_derived_columns!(values, config, read_input)
+        _mark_finite_center_rows!(valid, values, n_pixels, n_outputs)
+    end
+
+    for passed in quality
+        _apply_center_quality!(valid, idx, passed, transpose_data)
     end
 
     nir_index = _center_var_position(config, "vegetation_nir", 2;
@@ -288,15 +316,22 @@ function _center_values(filepath::String, config::DataSourceConfig,
             nir = values[i, nir_index]
             blue = values[i, blue_index]
             swir = values[i, swir_index]
-            values[i, n_vars + 1] = compute_evi(red, nir, blue; L=T(1))
-            values[i, n_vars + 2] = compute_ndvi(red, nir)
-            values[i, n_vars + 3] = compute_nirv(red, nir)
-            values[i, n_vars + 4] = compute_ndwi(nir, swir)
+            values[i, n_outputs + 1] = compute_evi(red, nir, blue; L=T(1))
+            values[i, n_outputs + 2] = compute_ndvi(red, nir)
+            values[i, n_outputs + 3] = compute_nirv(red, nir)
+            values[i, n_outputs + 4] = compute_ndwi(nir, swir)
         end
-        _mark_finite_center_rows!(valid, values, n_pixels, n_vars + n_veg)
+        _mark_finite_center_rows!(valid, values, n_pixels, n_outputs + n_veg)
     end
 
     values, valid
+end
+
+function _apply_center_quality!(valid, idx, passed, transpose_data)
+    for (i, ci) in enumerate(idx)
+        valid[i] &= _center_data_value(passed, ci, transpose_data)
+    end
+    nothing
 end
 
 function _center_var_position(config::DataSourceConfig, option::String,

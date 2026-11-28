@@ -490,7 +490,7 @@ end
         for lon in (10.0, 100.0, 200.0, 355.0)
             phase = side * (0.5 + lon / 90)
             lat = asind((phase - round(phase)) / (0.75 * side))
-            delta = rad2deg(0.15 / (S._HEALPIX_EARTH_RADIUS * cosd(lat)))
+            delta = rad2deg(0.15 / (S._EARTH_RADIUS * cosd(lat)))
             west, east = ang2pix_nest(side, lon - delta, lat), ang2pix_nest(side, lon + delta, lat)
             @test west != east
             for (sample, expected) in ((lon - delta, west), (lon + delta, east))

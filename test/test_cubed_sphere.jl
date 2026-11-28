@@ -503,3 +503,49 @@ end
                                          CircularFootprintGridding())
     end
 end
+@testset "Cubed-sphere cell areas" begin
+    S = SatelliteGridding
+    # Independent spherical polygon area via two l’Huilier triangles. The
+    # side lengths are great-circle distances from the stored corner angles.
+    function arc(a, b)
+        lon1, lat1 = a
+        lon2, lat2 = b
+        hav = sind((lat2 - lat1) / 2)^2 +
+              cosd(lat1) * cosd(lat2) * sind((lon2 - lon1) / 2)^2
+        2 * asin(sqrt(hav))
+    end
+    function triangle(a, b, c)
+        x, y, z = arc(a, b), arc(b, c), arc(c, a)
+        s = (x + y + z) / 2
+        4 * atan(sqrt(tan(s / 2) * tan((s - x) / 2) *
+                      tan((s - y) / 2) * tan((s - z) / 2)))
+    end
+
+    for (Nc, definition) in ((180, GMAOCubedSphereDefinition()),
+                              (12, EquiangularCubedSphereDefinition()))
+        spec = CubedSphereGridSpec(; Nc, definition, T=Float64)
+        areas = S._cube_cell_areas(spec)
+        @test size(areas) == (Nc, Nc, 6)
+        @test all(>(0), areas)
+        @test sum(areas) ≈ 4pi * S._EARTH_RADIUS^2 rtol=1e-12
+        @test all(areas[:, :, p] == areas[:, :, 1] for p in 2:6)
+        @test areas == S._cube_cell_areas(CubedSphereGridSpec(; Nc, definition, T=Float32))
+        corner(i, j, p) = (spec.corners_lon[i, j, p], spec.corners_lat[i, j, p])
+        for (i, j, p) in ((1, 2, 1), (Nc, Nc ÷ 2, 4), (Nc ÷ 2, Nc ÷ 2, 3), (2, Nc, 6))
+            a, b, c, d = corner(i, j, p), corner(i+1, j, p), corner(i+1, j+1, p), corner(i, j+1, p)
+            @test areas[i, j, p] ≈ (triangle(a, b, c) + triangle(a, c, d)) * S._EARTH_RADIUS^2 rtol=1e-10
+        end
+    end
+
+    @testset "Large refinement solid angles" begin
+        Nc = 1 << 16
+        corner_primitive(x, y) = atan(x * y, sqrt(1 + x^2 + y^2))
+        for law in (S.GMAOEqualDistanceGnomonic(), S.EquiangularGnomonic()),
+            (i, j) in ((1, 1), (Nc, Nc ÷ 2), (Nc ÷ 2, Nc ÷ 2), (Nc ÷ 3, Nc - 1))
+            edges(T) = map(k -> S._edge_tangent_coordinate(law, k, Nc, T), (i, i+1, j, j+1))
+            x0, x1, y0, y1 = edges(BigFloat)
+            expected = corner_primitive(x1, y1) - corner_primitive(x0, y1) - corner_primitive(x1, y0) + corner_primitive(x0, y0)
+            @test S._cube_cell_solid_angle(edges(Float64)...) ≈ Float64(expected) rtol=2e-11
+        end
+    end
+end

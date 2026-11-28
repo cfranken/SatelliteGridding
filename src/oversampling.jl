@@ -876,7 +876,7 @@ end
                                               values, reference, fp, nsq, n_vars, atomic,
                                               scratch, offset)
     T = eltype(weights)
-    n_lon, n_lat = size(weights)
+    n_lon, n_lat = _spatial_shape(weights)
     @inbounds flag = skip[fp]
     if flag == 1
         cell = _rect_sample_cell(ix, iy, fp, 1, n_lon, n_lat)
@@ -909,7 +909,7 @@ end
 @inline function _scatter_rectangular_footprint!(sums, weights, pass, ix, iy, skip,
                                                  values, reference, fp, nsq, w, n_vars, atomic)
     T = eltype(weights)
-    n_lon, n_lat = size(weights)
+    n_lon, n_lat = _spatial_shape(weights)
     @inbounds flag = skip[fp]
     if flag == 1
         cell = _rect_sample_cell(ix, iy, fp, 1, n_lon, n_lat)

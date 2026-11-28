@@ -11,8 +11,8 @@
             write(outfile, "preserve this file on invalid configuration")
             @test_throws ErrorException grid_center(cfg, gs, ts; outfile=outfile, geo_provider=:invalid)
             @test read(outfile, String) == "preserve this file on invalid configuration"
-            @test_throws ErrorException grid_l2(cfg, CubedSphereGridSpec(Nc=4), ts;
-                outfile=outfile, zarr_out=joinpath(dir, "cube.zarr"))
+            @test_throws ErrorException grid_l2(cfg, HEALPixGridSpec(nside=4), ts;
+                outfile=outfile, zarr_out=joinpath(dir, "healpix.zarr"))
             @test read(outfile, String) == "preserve this file on invalid configuration"
 
             # Validate the geolocation lookup before truncating an existing file.
@@ -464,6 +464,253 @@
             dated_file = joinpath(dated, "input.nc")
             write(dated_file, "synthetic input")
             @test find_files("input.nc", joinpath(literal, "YYYY", "DOY"), DateTime(2020, 2, 1)) == [dated_file]
+            mkdir(joinpath(dated, "directory.nc"))
+            @test find_files("*.nc", dated, DateTime(2020, 2, 1)) == [dated_file]
+        end
+    end
+end
+@testset "Explicit lists and derived soundings" begin
+    S = SatelliteGridding
+    mktempdir() do dir
+        files = [joinpath(dir, name) for name in ("z-granule.nc", "a-granule.nc")]
+        third = joinpath(dir, "third-granule.nc")
+        for (file, label) in zip([files; third], ("First listed", "Second listed", "Third listed"))
+            _accuracy_input(file, fill((8.1, 8.2, 3.1, 3.2), 4), Float32[2, 8, 50, 999];
+                            qa=Float32[1, 1, 1, NCDatasets.fillvalue(Float32)])
+            Dataset(file, "a") do ds
+                ds["signal"].attrib["long_name"] = label
+                science = defGroup(ds, "Science")
+                factor = defVar(science, "correction", Int16, ("sounding",);
+                                attrib=["scale_factor" => 0.5f0, "units" => "1",
+                                        "missing_value" => NCDatasets.fillvalue(Int16)])
+                factor.var[:] = Int16[4, 2, NCDatasets.fillvalue(Int16), 10]
+            end
+        end
+        config_path = joinpath(dir, "config.toml")
+        write(config_path, """
+            [basic]
+            lat = "lat"
+            lon = "lon"
+            lat_bnd = "lat_bounds"
+            lon_bnd = "lon_bounds"
+            [grid]
+            signal = "signal"
+            [filter]
+            qa = ">= 1"
+            [derived.daily]
+            operation = "product"
+            inputs = ["signal", "Science/correction"]
+            [derived.three_inputs]
+            operation = "product"
+            inputs = ["signal", "Science/correction", "Science/correction"]
+            [metadata.overrides.daily]
+            units = "custom"
+            long_name = "Daily signal"
+            [center]
+            min_count = 1
+            """)
+        config = load_config(config_path)
+        @test isempty(config.file_pattern) && isempty(config.folder)
+        @test S._output_variables(config) == ["signal", "daily", "three_inputs"]
+        for bad in (Dict("operation" => "sum", "inputs" => ["a", "b"]),
+                    Dict("operation" => "product", "inputs" => ["a"]),
+                    Dict("operation" => "product", "inputs" => ["a", "b"], "unexpected" => 1))
+            @test_throws ArgumentError S._parse_derived(Dict("bad" => bad), config.grid_vars)
+        end
+        @test S._derived_units(S.Product(), ["mW/m2/sr/nm", "1"]) == "mW/m2/sr/nm"
+        @test S._derived_units(S.Product(), ["W/m^2/sr/µm", "n/a"]) == "W/m^2/sr/µm"
+        @test S._derived_units(S.Product(), ["ppm", "m"]) == "ppm m"
+        @test S._derived_units(S.Product(), ["mW/m2/sr/nm", "s"]) == "(mW/m2/sr/nm) s"
+        @test S._derived_units(S.Product(), ["1", " "]) == "1"
+        @test S._derived_units(S.Product(), ["ppm", nothing]) === nothing
+        mapping = Dict("2021-01-01" => files, "2021-01-03" => [third])
+        outside = joinpath(dir, "outside.nc")
+        missing_outside = joinpath(dir, "absent.nc")
+        touch(outside)
+        supplied = merge(mapping, Dict("2021-01-06" => [outside, missing_outside]))
+        list_path = joinpath(dir, "files.json")
+        write(list_path, S.JSON.json(supplied))
+        source = load_file_list(list_path)
+        start = DateTime(2021, 1, 1)
+        stop = DateTime(2021, 1, 3)
+        @test input_files(source, Date(start)) == files
+        @test isempty(input_files(source, Date(start) + Day(1)))
+        @test input_files(source, start, stop) == [files; third]
+        @test_throws ArgumentError FileListInputSource(Dict("2021-1-2" => files))
+        @test_throws ArgumentError FileListInputSource(Dict("2021-01-02" => first(files)))
+
+        rect = GridSpec(lat_min=0.0, lat_max=10.0, lon_min=0.0, lon_max=10.0,
+                        dlon=10.0, dlat=10.0)
+        tiled = TimeSpec(start, stop, Day(1))
+        rolled = TimeSpec(start, stop, Day(1); sample_step=Day(1), window_halfwidth_days=1)
+        nc = joinpath(dir, "out.nc")
+        @test_throws ArgumentError grid_l2(config, rect, tiled; outfile=nc, verbose=false)
+        alias_path = joinpath(dir, "alias.nc")
+        symlink(first(files), alias_path)
+        for duplicate in (Dict(Date(start) => [first(files), alias_path]),
+                          Dict(Date(start) => files, Date(stop) + Day(3) => [alias_path]))
+            @test_throws ArgumentError FileListInputSource(duplicate)
+            @test_throws ArgumentError grid_l2(config, rect, rolled; input_source=duplicate,
+                                              outfile=nc, verbose=false)
+            @test !ispath(nc)
+        end
+        no_input = Dict("2021-01-06" => [outside, missing_outside])
+        untouched_store = joinpath(dir, "untouched.zarr")
+        @test_throws ErrorException grid_l2(config, rect, rolled; input_source=no_input,
+                                            outfile=nc, zarr_out=untouched_store, verbose=false)
+        @test !ispath(nc) && !ispath(untouched_store)
+        write(nc, "existing netCDF sentinel")
+        mkpath(untouched_store)
+        sentinel = joinpath(untouched_store, "sentinel")
+        write(sentinel, "existing Zarr sentinel")
+        @test_throws ErrorException grid_l2(config, rect, tiled; input_source=no_input,
+                                            outfile=nc, zarr_out=untouched_store, verbose=false)
+        @test_throws ErrorException grid_center(config, rect, tiled; input_source=no_input,
+                                                outfile=nc, verbose=false)
+        @test read(nc, String) == "existing netCDF sentinel"
+        @test readdir(untouched_store) == ["sentinel"]
+        @test read(sentinel, String) == "existing Zarr sentinel"
+        for path in (joinpath(dir, "missing.nc"), joinpath(dir, "empty.nc"))
+            endswith(path, "empty.nc") && touch(path)
+            bad = FileListInputSource(Dict(Date(start) => [path]))
+            @test_throws ArgumentError grid_l2(config, rect, tiled; input_source=bad, outfile=nc,
+                                               verbose=false, keep_going=true)
+        end
+
+        for (schedule, backend, weights) in ((tiled, nothing, [4, 0, 2]), (rolled, CPU(), [4, 6, 2]))
+            config.options["output"] = Dict("statistics" => ["sum_w2", "n_soundings"])
+            grid_l2(config, rect, schedule; input_source=source, outfile=nc, verbose=false,
+                    compute_std=true, n_oversample=2, backend)
+            Dataset(nc) do ds
+                @test collect(skipmissing(ds["signal"][:])) == fill(5, count(>(0), weights))
+                @test collect(skipmissing(ds["daily"][:])) == fill(6, count(>(0), weights))
+                @test collect(skipmissing(ds["daily_std"][:])) == fill(2, count(>(0), weights))
+                @test collect(skipmissing(ds["three_inputs"][:])) == fill(8, count(>(0), weights))
+                @test ds["n"][:] == ds["n_soundings"][:] == ds["sum_w2"][:] == weights
+                @test ds["signal"].attrib["long_name"] == "First listed"
+                @test ds["daily"].attrib["long_name"] == "Daily signal"
+                @test ds["daily"].attrib["units"] == ds["daily_std"].attrib["units"] == "custom"
+                @test ds["three_inputs"].attrib["units"] == "ppm"
+                @test ds["three_inputs"].attrib["long_name"] ==
+                      "product of signal and Science/correction and Science/correction"
+                @test ds.attrib["input_source"] == "file_list"
+                @test S.JSON.parse(ds.attrib["input_file_list"]) == mapping
+                @test ds.attrib["filters"] == "qa: x >= 1.0"
+            end
+        end
+
+        delete!(config.options, "output")
+        grid(config, rect, tiled, CenterPointGridding(); input_source=supplied, outfile=nc, verbose=false)
+        Dataset(nc) do ds
+            @test ds.attrib["min_count"] == 1
+            @test ds.attrib["variable_masks"] == "shared"
+            @test ds["n"][:] == [4, 0, 2]
+            @test isequal(ds["daily"][:], [6, missing, 6])
+            @test S.JSON.parse(ds.attrib["input_file_list"]) == mapping
+        end
+
+        cube = CubedSphereGridSpec(Nc=4, T=Float64)
+        store = joinpath(dir, "cube.zarr")
+        grid_l2(config, cube, tiled; input_source=source, outfile=nc, zarr_out=store, verbose=false,
+                compute_std=true, n_oversample=2)
+        gz = zopen(store)
+        Dataset(nc) do ds
+            area = ds["cell_area"]
+            @test dimnames(area) == ("Xdim", "Ydim", "nf")
+            @test area.attrib["standard_name"] == "cell_area"
+            @test area.attrib["units"] == "m2"
+            @test area[:, :, :] == gz["cell_area"][:, :, :] == S._cube_cell_areas(cube)
+            @test ds["daily"].attrib["cell_measures"] == "area: cell_area"
+            @test gz["daily"][:, :, :, 1] ≈ coalesce.(ds["daily"][:, :, :, 1], NaN32) nans=true
+        end
+        @test gz["cell_area"].attrs["_ARRAY_DIMENSIONS"] == ["nf", "Ydim", "Xdim"]
+        @test gz["cell_area"].attrs["standard_name"] == "cell_area"
+        @test gz["daily"].attrs["cell_measures"] == "area: cell_area"
+        @test gz["daily"].attrs["_ARRAY_DIMENSIONS"] == ["time", "nf", "Ydim", "Xdim"]
+        @test gz["daily"].attrs["long_name"] == "Daily signal"
+        @test gz["daily_sem"].attrs["units"] == "custom"
+        @test gz["signal"].attrs["units"] == "ppm"
+        @test gz["signal"].attrs["long_name"] == "First listed"
+        @test gz.attrs["variable_masks"] == "shared"
+        @test gz["daily"].attrs["processing_provenance"]["input_file_lists"] == [mapping]
+        @test init_zarr_store(store, cube, S._output_variables(config)) isa Zarr.ZGroup
+    end
+end
+
+
+@testset "Packed metadata, threshold and center quality" begin
+    S = SatelliteGridding
+    mktempdir() do dir
+        input = joinpath(dir, "data.nc")
+        footprint = (0.1, 0.4, 0.2, 0.6)
+        _accuracy_input(input, fill(footprint, 3), Float32[2, 8, 3])
+        Dataset(input, "a") do ds
+            packed = ds["packed"]
+            packed.attrib["add_offset"] = 100f0
+            packed.attrib["valid_range"] = Int16[0, 32]
+            packed.attrib["valid_min"] = Int16(0)
+            packed.attrib["valid_max"] = Int16(32)
+            q = defVar(ds, "packed_qa", UInt8, ("sounding",); attrib=["scale_factor" => 0.01f0])
+            q.var[:] = UInt8[69, 70, 71]
+            flag = defVar(ds, "center_flag", Int16, ("sounding",); fillvalue=Int16(-1))
+            flag.var[:] = Int16[2, 3, -1]
+        end
+        spec = GridSpec(lat_min=0.0, lat_max=1.0, lon_min=0.0, lon_max=1.0, dlon=1.0, dlat=1.0)
+        date = S.ZARR_EPOCH
+        time = TimeSpec(DateTime(date), DateTime(date), Day(1))
+        source = Dict(date => [input])
+        opts = (; input_source=source, progress=false, verbose=false)
+        config = DataSourceConfig(Dict("lat" => "lat", "lon" => "lon",
+                                       "lat_bnd" => "lat_bounds", "lon_bnd" => "lon_bounds"),
+                                  OrderedDict("sif_without_units" => "packed"),
+                                  [FilterRule("packed_qa", :ge, 0.7)], "", "")
+        config.derived["sif_product"] = S.DerivedVariable(S.Product(), ["packed", "packed"])
+        nc = joinpath(dir, "packed.nc")
+        for masks in (SharedMasks(), IndependentMasks())
+            store = joinpath(dir, S._mask_policy_name(masks) * ".zarr")
+            grid_l2(config, spec, time; outfile=nc, zarr_out=store, variable_masks=masks,
+                    compute_std=true, n_oversample=2, opts...)
+            gz = zopen(store)
+            Dataset(nc) do ds
+                @test ds.attrib["min_weight"] == gz.attrs["min_weight"] == S._L2_MIN_WEIGHT
+                @test ds.attrib["variable_masks"] == gz.attrs["variable_masks"] == S._mask_policy_name(masks)
+                for name in ("sif_without_units", "sif_product")
+                    for key in ("valid_range", "valid_min", "valid_max", "units")
+                        @test !haskey(ds[name].attrib, key)
+                        @test !haskey(gz[name].attrs, key)
+                    end
+                    @test !haskey(gz[S._zarr_deviation_name(masks, name)].attrs, "units")
+                end
+                @test ds["sif_without_units"][1, 1, 1] == gz["sif_without_units"][1, 1, 1] == 111
+            end
+        end
+
+        config.options["min_weight"] = 3
+        store = joinpath(dir, "shared.zarr")
+        grid_l2(config, spec, time; outfile=nc, zarr_out=store, opts..., compute_std=true)
+        gz = zopen(store)
+        Dataset(nc) do ds
+            @test ds.attrib["min_weight"] == gz.attrs["min_weight"] == 3
+            @test ds["n"][1, 1, 1] == gz["sif_without_units_n"][1, 1, 1] == 2
+            @test ismissing(ds["sif_without_units"][1, 1, 1])
+            @test isnan(gz["sif_without_units"][1, 1, 1])
+            @test isnan(gz["sif_without_units_sem"][1, 1, 1])
+        end
+
+        empty!(config.derived)
+        empty!(config.grid_vars)
+        config.grid_vars["flag"] = "center_flag"
+        config.options["min_count"] = 1
+        grid_center(config, spec, time; outfile=nc, opts...)
+        Dataset(nc) do ds
+            @test ds["n"][1, 1, 1] == 1
+            @test ds["flag"][1, 1, 1] == 3
+        end
+        Dataset(input) do ds
+            @test eltype(S._read_numeric_array(ds, "center_flag")) === Float64
+        end
+        for key in ("valid_range", "valid_min", "valid_max")
+            @test_throws ArgumentError S._validate_metadata_options(Dict("variable_attributes" => [key]))
         end
     end
 end

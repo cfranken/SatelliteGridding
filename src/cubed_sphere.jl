@@ -9,11 +9,8 @@
 #   commit 6522d85 ("Add closed-form cubed-sphere inverse projection
 #                    lonlat_to_panel_xy")
 #
-# Only the self-contained projection chain is reproduced here — the mesh,
-# panel connectivity, spherical-area metrics, and tangent-basis helpers from
-# the source are intentionally omitted because the gridder needs only the
-# forward map (to build cell-center / corner lon-lat arrays for the NetCDF
-# coordinates) and the inverse map (to scatter observations onto cells).
+# The projection supplies cell centers and corners, the inverse maps
+# observations to cells, and the edge coordinates define the spherical areas.
 #
 # "Cubed sphere" is not a single geometry: GEOS-IT/GEOS-FP (and therefore
 # GCHP when driven by GMAO met) use the GMAO equal-distance gnomonic grid with
@@ -542,6 +539,35 @@ grid_shape(spec::CubedSphereGridSpec) = (spec.Nc, 6 * spec.Nc)
 payload_dims(::CubedSphereGridSpec) = ("Xdim", "Ydim", "nf")
 _output_spatial_shape(spec::CubedSphereGridSpec) = (spec.Nc, spec.Nc, 6)
 
+# Van Oosterom and Strackee (1983), applied to unnormalized vertices on x=1. For each
+# half of the gnomonic cell the determinant reduces to Δx Δy.
+@inline _cube_corner_dot(a, b) = 1 + a[1] * b[1] + a[2] * b[2]
+
+function _cube_triangle_angle(a, b, c, determinant)
+    na, nb, nc = sqrt(_cube_corner_dot(a, a)), sqrt(_cube_corner_dot(b, b)), sqrt(_cube_corner_dot(c, c))
+    denominator = na * nb * nc + _cube_corner_dot(a, b) * nc +
+                  _cube_corner_dot(b, c) * na + _cube_corner_dot(c, a) * nb
+    2 * atan(determinant, denominator)
+end
+
+function _cube_cell_solid_angle(x0, x1, y0, y1)
+    determinant = (x1 - x0) * (y1 - y0)
+    a, b, c, d = (x0, y0), (x1, y0), (x1, y1), (x0, y1)
+    _cube_triangle_angle(a, b, c, determinant) + _cube_triangle_angle(a, c, d, determinant)
+end
+
+function _cube_cell_areas(spec::CubedSphereGridSpec)
+    Nc = spec.Nc
+    law = coordinate_law(spec.definition)
+    edges = [_edge_tangent_coordinate(law, i, Nc, Float64) for i in 1:(Nc + 1)]
+    # Panel conventions and longitude offsets are sphere isometries.
+    panel = [_EARTH_RADIUS^2 * _cube_cell_solid_angle(edges[i], edges[i+1], edges[j], edges[j+1])
+             for i in 1:Nc, j in 1:Nc]
+    repeat(panel; outer=(1, 1, last(_output_spatial_shape(spec))))
+end
+
+const _CELL_AREA_ATTRIBUTES = ["standard_name" => "cell_area", "units" => "m2"]
+
 function write_coordinates!(ds, spec::CubedSphereGridSpec)
     Nc = spec.Nc
     # Dimension names and ordering follow native GEOS/GCHP cubed-sphere output so
@@ -586,9 +612,12 @@ function write_coordinates!(ds, spec::CubedSphereGridSpec)
     ds_clons[:, :, :] = Float64.(spec.corners_lon)
     ds_clats[:, :, :] = Float64.(spec.corners_lat)
 
+    area = defVar(ds, "cell_area", Float64, payload_dims(spec); attrib=_CELL_AREA_ATTRIBUTES)
+    area[:, :, :] = _cube_cell_areas(spec)
+
     # CF grid-mapping anchor (data variables carry `grid_mapping = "cubed_sphere"`).
     defVar(ds, "cubed_sphere", Int32, ();
-           attrib=["grid_mapping_name" => "gnomonic cubed-sphere"])
+           attrib=["grid_mapping_name" => "gnomonic cubed-sphere", "earth_radius" => _EARTH_RADIUS])
 
     # Global attributes: CF + GCHP-style plus self-describing CS provenance.
     ds.attrib["Conventions"] = "CF"

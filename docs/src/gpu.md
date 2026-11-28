@@ -67,6 +67,24 @@ or `--accumulator-precision float32` to select single precision for weights,
 shifted sums, and daily moments. KA CPU and CUDA default to Float64. Metal
 requires Float32 and rejects an explicit Float64 setting.
 
+### Variable masks
+
+KA CPU, CUDA, and Metal use the same independent-mask scatter logic for
+rectangular and spherical L2 footprints. Select it with
+`variable_masks=IndependentMasks()` or `--variable-masks independent`.
+Each pass computes footprint geometry and cell assignment for all fields
+together. Finite values update their own shifted sums, weights and optional
+overlap statistics. The standard-deviation replay uses the same per-field
+mask, and rolling windows merge each field with its own daily weights.
+
+Independent masks add one weight plane and one plane per enabled statistic
+for each field. Shared masks store one plane of each across all fields.
+For HEALPix `nside=1024` with six fields and Float64 accumulation, weights
+use 576 MiB per grid in independent mode and 96 MiB in shared mode.
+Including Float64 `sum_w2` and Int32 `n_soundings` raises those totals to
+1,440 MiB and 240 MiB. Mean and centered-moment storage is the same in both
+modes. Rolling windows also keep daily moment grids in host memory.
+
 ### Spherical grids
 
 HEALPix and cubed-sphere grids support quadrilateral Level-2 footprints on `cpu`, `cuda`, and

@@ -4,6 +4,9 @@ function _add_common_args!(s; spacing, start_date, stop_date, step_days, config_
             help = config_help
             arg_type = String
             required = true
+        "--file-list"
+            help = "JSON file mapping UTC dates (YYYY-MM-DD) to ordered input paths"
+            arg_type = String
         "--outFile", "-o"
             help = outfile_help
             arg_type = String
@@ -47,6 +50,10 @@ function _add_common_args!(s; spacing, start_date, stop_date, step_days, config_
             help = "Time step in days (or months if --monthly is set)"
             arg_type = Int64
             default = step_days
+        "--variable-masks"
+            help = "Science finiteness policy: shared (default) or independent (L2 footprints only)"
+            arg_type = String
+            range_tester = x -> x in ("shared", "independent")
         "--keepGoing"
             help = "Continue after per-file processing errors and report failures at the end"
             action = :store_true
@@ -153,11 +160,11 @@ function parse_l2_args(args=ARGS)
             arg_type = String
             range_tester = x -> lowercase(x) in ("float32", "float64")
         "--zarrOut"
-            help = "Also write a per-day Zarr v2 store at this path (additive; one chunk per variable per day, alongside the NetCDF). Requires Zarr.jl. Rectangular grids only."
+            help = "Write an additive per-day Zarr v2 store. Supports rectangular and cubed-sphere grids. Requires Zarr.jl."
             arg_type = String
             default = ""
         "--zarrMeta"
-            help = "Directory to write the dashboard meta.json (grid definition + variable registry). Used only with --zarrOut."
+            help = "Directory for the dashboard meta.json. Used with --zarrOut on rectangular grids."
             arg_type = String
             default = ""
         "--zarrEpoch"

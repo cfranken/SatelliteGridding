@@ -47,7 +47,7 @@ _default_registry_entry(v) = Dict{String,Any}(
     "label" => v, "units" => _zarr_units(v), "vmin" => 0, "vmax" => 1,
     "cmap" => "viridis", "mask" => "none")
 
-# Best-effort units for the Zarr array `units` attribute (display units live in meta.json).
+# Best-effort display units for the dashboard registry in meta.json.
 function _zarr_units(v::AbstractString)
     lv = lowercase(v)
     startswith(lv, "xco2") && return "ppm"
@@ -74,11 +74,21 @@ zarr_time_index(date, epoch::Date = ZARR_EPOCH) = Dates.value(Date(date) - epoch
 # True if a Zarr array `name` already exists under the store at `path`.
 _zarr_array_exists(path, name) = isfile(joinpath(path, name, ".zarray"))
 
-_validate_zarr_grid(::RectangularGridSpec) = nothing
+_validate_zarr_grid(::Union{RectangularGridSpec,CubedSphereGridSpec}) = nothing
 _validate_zarr_grid(spec::AbstractGridSpec) =
-    error("Zarr output requires a rectangular lat/lon grid (--gridType rect). Got $(typeof(spec)).")
+    error("Zarr output requires a rectangular or cubed-sphere grid. Got $(typeof(spec)).")
 
-function _validate_zarr_output(spec, options::NetCDFOptions)
+_validate_zarr_meta_grid(::RectangularGridSpec) = nothing
+_validate_zarr_meta_grid(spec::AbstractGridSpec) =
+    error("Zarr output requires a rectangular lat/lon grid for the dashboard meta.json. Got $(typeof(spec)).")
+
+_validate_zarr_output(spec, options) = _validate_zarr_output(spec, options, SharedMasks())
+_validate_zarr_output(spec, options, ::IndependentMasks) = _validate_zarr_grid(spec)
+_validate_zarr_meta_masks(::SharedMasks) = nothing
+_validate_zarr_meta_masks(::IndependentMasks) =
+    throw(ArgumentError("Dashboard Zarr metadata requires shared variable masks"))
+
+function _validate_zarr_output(spec, options::NetCDFOptions, ::SharedMasks)
     isempty(options.statistics) ||
         throw(ArgumentError("Zarr output does not support output.statistics; use NetCDF"))
     _validate_zarr_grid(spec)
@@ -113,11 +123,13 @@ end
 Write one day's gridded fields into the store `g` (the group returned by
 [`init_zarr_store`](@ref)) at the absolute time index for `date`. `grid_data`,
 `grid_std` are `[lon, lat, var]` (`grid_std` may be `nothing` for mean-only writes);
-`grid_weights` is `[lon, lat]` (fractional
-footprint weights). Writes exactly one chunk per array: the transposed/flipped
-mean, the per-cell count (`Int16`, weights rounded; empty → −1), and — when
-`compute_std` — the standard error of the mean `std / √n`. Empty cells stay
-NaN / −1; zeros are never written.
+shared weights have shape `[lon, lat]`. Shared-mask writes store the mean,
+the rounded `Int16` weight, and, when requested, the standard error `std / √n`.
+Independent weights have shape `[lon, lat, var]`. Independent-mask writes store
+the mean, fractional weight sum, optional overlap statistics, and optional
+population standard deviation. Pass the same `output_options` used to
+initialize the store. The destination array metadata identifies the mask policy
+when `variable_masks` is omitted.
 
 Requires `using Zarr` (provided by the `SatelliteGriddingZarrExt` extension).
 """
@@ -153,10 +165,28 @@ end
 
 # Zarr output is additive and may combine independent SIF / XCO2 runs. Keep
 # provenance per output variable so one product cannot overwrite another's.
+_zarr_deviation_name(::SharedMasks, name) = name * "_sem"
+_zarr_deviation_name(::IndependentMasks, name) = name * _STD_SUFFIX
+_zarr_matching_deviation(::SharedMasks, attrs, name) = true
+_zarr_matching_deviation(::IndependentMasks, attrs, name) =
+    get(attrs, _STATISTIC_ROLE, nothing) == "population_std" &&
+    get(attrs, _STATISTIC_MEAN, nothing) == name
+
 # Like consolidate_zarr!, this helper needs no Zarr package dependency.
-function _write_zarr_provenance!(path, config::DataSourceConfig, metadata::InputMetadata, command)
+function _write_zarr_provenance!(path, config::DataSourceConfig, metadata::InputMetadata, command, masks,
+                                 min_weight, compute_std)
+    policy = _mask_policy_name(masks)
+    globals_file = joinpath(path, ".zattrs")
+    globals = isfile(globals_file) ? JSON.parsefile(globals_file) : Dict{String,Any}()
+    # The root describes the most recent run. Additive stores may combine products.
+    globals["variable_masks"] = policy
+    globals["min_weight"] = min_weight
+    open(globals_file, "w") do io
+        JSON.print(io, globals)
+    end
     software = _software_provenance()
-    for name in keys(config.grid_vars)
+    source_files = metadata.input_file_list === nothing ? nothing : JSON.parse(metadata.input_file_list)
+    for name in _output_variables(config)
         file = joinpath(path, name, ".zattrs")
         attrs = JSON.parsefile(file)
         provenance = get!(attrs, "processing_provenance", Dict{String,Any}())
@@ -177,9 +207,33 @@ function _write_zarr_provenance!(path, config::DataSourceConfig, metadata::Input
             version in versions || push!(versions, version)
         end
         command === nothing || (provenance["last_command"] = command)
+        provenance["variable_masks"] = policy
+        provenance["min_weight"] = min_weight
         provenance["filters"] = [_format_filter_rule(r) for r in config.filters]
+        if source_files !== nothing
+            lists = get!(provenance, "input_file_lists", Any[])
+            source_files in lists || push!(lists, source_files)
+        end
+        variable_attributes = get(metadata.variable_attributes, name, nothing)
+        # Units are replaced only by a run that knows them, so an additive store keeps
+        # units an earlier run wrote (the store itself no longer guesses them).
+        for key in _SOURCE_STORAGE_ATTRIBUTES
+            pop!(attrs, key, nothing)
+        end
+        variable_attributes === nothing || merge!(attrs, variable_attributes)
         open(file, "w") do io
             JSON.print(io, attrs)
+        end
+        std_file = joinpath(path, _zarr_deviation_name(masks, name), ".zattrs")
+        if compute_std && isfile(std_file)
+            std = JSON.parsefile(std_file)
+            if _zarr_matching_deviation(masks, std, name)
+                units = _standard_deviation_units(metadata, name)
+                units === nothing || (std["units"] = units)
+                open(std_file, "w") do io
+                    JSON.print(io, std)
+                end
+            end
         end
     end
     nothing
@@ -204,7 +258,7 @@ function write_zarr_meta_json(webdir::AbstractString, grid_spec::RectangularGrid
         prev = JSON.parsefile(path)
         haskey(prev, "variables") && merge!(variables, Dict{String,Any}(prev["variables"]))
     end
-    for v in keys(grid_vars)
+    for v in _output_names(grid_vars)
         variables[v] = get(registry, v, _default_registry_entry(v))
     end
 
@@ -222,5 +276,5 @@ function write_zarr_meta_json(webdir::AbstractString, grid_spec::RectangularGrid
 end
 
 function write_zarr_meta_json(webdir::AbstractString, spec::AbstractGridSpec, grid_vars; kwargs...)
-    _validate_zarr_grid(spec)
+    _validate_zarr_meta_grid(spec)
 end

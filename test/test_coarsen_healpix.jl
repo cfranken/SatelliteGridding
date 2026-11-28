@@ -101,6 +101,24 @@
             @test ismissing(ds["n_soundings"][parent, 1])
         end
 
+        cfg.options["min_weight"] = 2
+        grid_l2(cfg, HEALPixGridSpec(nside=16, T=Float64), times; outfile=fine, opts...)
+        guarded = joinpath(dir, "guarded.nc")
+        @test_throws ArgumentError coarsen_healpix(fine, guarded)
+        @test !ispath(guarded)
+        @test_logs (:warn, r"weight threshold masking") coarsen_healpix(fine, guarded; allow_thresholded=true)
+        Dataset(guarded) do ds
+            @test !haskey(ds.attrib, "min_weight")
+            @test !haskey(ds.attrib, "min_count")
+            @test any((ds["n"][:, 1] .> 0) .& ismissing.(ds["signal"][:, 1]))
+        end
+        Dataset(fine, "a") do ds
+            delete!(ds.attrib, "min_weight")
+            ds.attrib["min_count"] = 2
+        end
+        @test_throws ArgumentError coarsen_healpix(fine, guarded)
+        delete!(cfg.options, "min_weight")
+
         output["precision"] = "float32"
         output["significant_digits_mean"] = 4
         output["significant_digits_std"] = 3

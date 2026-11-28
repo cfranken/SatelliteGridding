@@ -31,12 +31,15 @@ nearly equal child means can dominate a small parent standard deviation.
 # Keyword Arguments
 - `n_oversample=nothing`: Sub-pixel factor in `1:1024`. `nothing` uses the grid's default.
 - `footprint_method::AbstractGriddingMethod=SubpixelGridding()`: Footprint geometry method.
+- `variable_masks=nothing`: Use the config policy or override it with `SharedMasks()`
+  or `IndependentMasks()`. Independent masks screen each variable separately.
 - `compute_std::Bool=false`: Also compute per-cell standard deviation on
   sequential and KA paths. KA replays input files to refine the mean for
   Float32 accumulators and whenever standard deviation is requested.
   Mean-only Float64 KA runs use a single pass.
 - `verbose::Bool=true`: Log run status with `@info`.
 - `outfile::String="gridded_output.nc"`: Output file path
+- `input_source=nothing`: An input source or a day-to-files mapping. Defaults to the config glob.
 - `backend`: KernelAbstractions backend (default: `nothing` for sequential Welford path).
   Use `CPU()`, `CUDABackend()`, `MetalBackend()`, or another compatible KA backend.
 - `geometry_precision=nothing`: Spherical KA subdivision and locator precision.
@@ -58,6 +61,8 @@ function grid_l2(config::DataSourceConfig, grid_spec::AbstractGridSpec, time_spe
                  footprint_method::AbstractGriddingMethod=SubpixelGridding(),
                  compute_std::Bool=false,
                  outfile::String="gridded_output.nc",
+                 input_source=nothing,
+                 variable_masks=nothing,
                  zarr_out::Union{Nothing,String}=nothing,
                  zarr_meta::Union{Nothing,String}=nothing,
                  zarr_epoch::Date=ZARR_EPOCH,
@@ -69,9 +74,12 @@ function grid_l2(config::DataSourceConfig, grid_spec::AbstractGridSpec, time_spe
                  verbose::Bool=true,
                  command::Union{Nothing,String}=nothing)
     method = _resolve_footprint_method(footprint_method, _validate_n_oversample(n_oversample))
-    run = L2Run(method, compute_std, outfile, zarr_out, zarr_meta, zarr_epoch,
+    masks = _variable_masks(config.options, variable_masks)
+    min_weight = _l2_min_weight(config.options)
+    run = L2Run(method, masks, min_weight, compute_std, outfile, zarr_out, zarr_meta, zarr_epoch,
                 keep_going, progress, verbose, command)
-    _start_l2(backend, config, grid_spec, time_spec, run, geometry_precision, accumulator_precision)
+    source = _resolve_input_source(config, input_source)
+    _start_l2(backend, config, grid_spec, time_spec, run, source, geometry_precision, accumulator_precision)
 end
 
 const _FootprintGridding = Union{SubpixelGridding,CircularFootprintGridding}
@@ -82,8 +90,10 @@ _resolve_footprint_method(method::AbstractGriddingMethod, n) =
     error("grid_l2 supports SubpixelGridding and CircularFootprintGridding; use grid_center for center-coordinate gridding")
 
 """Resolved footprint method, output destinations, and run controls for L2."""
-struct L2Run{M}
+struct L2Run{M,V}
     method::M
+    masks::V
+    min_weight::Float64
     compute_std::Bool
     outfile::String
     zarr_out::Union{Nothing,String}
@@ -96,10 +106,12 @@ struct L2Run{M}
 end
 
 """Input and output state shared for every file and snapshot in an L2 run."""
-struct L2Context{G,R,O,D,N,Z}
+struct L2Context{G,R,S,O,D,N,Z}
     config::DataSourceConfig
+    variables::Vector{String}
     spec::G
     run::R
+    days::S
     output_options::O
     ds::D
     nc_vars::N
@@ -128,15 +140,22 @@ function _l2_schedule(time_spec)
     (; snapshots, step, time_long_name, status)
 end
 
-function _grid_l2(backend, config, spec, time_spec, run, geometry_precision, accumulator_precision)
+function _grid_l2(backend, config, spec, time_spec, run, source, geometry_precision, accumulator_precision)
     ka_options = _ka_options(spec, backend, geometry_precision, accumulator_precision)
     _validate(spec, run.method)
     output_options = _output_options(config.options)
-    run.zarr_out === nothing || _validate_zarr_output(spec, output_options)
+    run.zarr_out === nothing || _validate_zarr_output(spec, output_options, run.masks)
+    if run.zarr_out !== nothing && run.zarr_meta !== nothing
+        _validate_zarr_meta_grid(spec)
+        _validate_zarr_meta_masks(run.masks)
+    end
     _validate_l2_geometry_config(config, run.method)
-    metadata = InputMetadata(config)
+    variables = _output_variables(config)
 
     (; snapshots, step, time_long_name, status) = _l2_schedule(time_spec)
+    windows = [_l2_window(time_spec, d, step) for d in snapshots]
+    days = _run_input_files(source, windows)
+    metadata = InputMetadata(config, source, days)
     n_times = length(snapshots)
     acc1, acc2 = accumulator_shape(spec)
 
@@ -155,35 +174,36 @@ function _grid_l2(backend, config, spec, time_spec, run, geometry_precision, acc
     ds, nc_vars, zg = nothing, nothing, nothing
     try
         if write_nc
-            ds, nc_vars = create_output_dataset(run.outfile, spec, n_times, config.grid_vars,
+            ds, nc_vars = create_output_dataset(run.outfile, spec, n_times, variables,
                 run.compute_std; window_bounds=true, time_long_name, command=run.command,
-                filters=config.filters, output_options)
+                filters=config.filters, output_options, variable_masks=run.masks)
         end
         if run.zarr_out !== nothing
-            zg = init_zarr_store(run.zarr_out, spec, config.grid_vars;
-                                 epoch=run.zarr_epoch, compute_std=run.compute_std)
+            zg = init_zarr_store(run.zarr_out, spec, variables;
+                                 epoch=run.zarr_epoch, compute_std=run.compute_std,
+                                 variable_masks=run.masks, output_options)
         end
-        acc = new_accumulator(spec, backend, ka_options, length(config.grid_vars),
-                              run.compute_std, step, output_options.statistics)
+        acc = new_accumulator(spec, backend, ka_options, length(variables),
+                              run.compute_std, step, output_options.statistics, run.masks)
         if write_nc
             ds.attrib["accumulator_precision"] = _precision_attribute(_l2_accumulator_precision(acc))
+            ds.attrib["min_weight"] = run.min_weight
             if spec isa AbstractSphericalGridSpec
                 ds.attrib["geometry_precision"] = _precision_attribute(_l2_geometry_precision(acc))
             end
         end
-        ctx = L2Context(config, spec, run, output_options, ds, nc_vars, zg, metadata, Ref(true))
-        total, successful = _run_l2_schedule!(acc, ctx, time_spec, snapshots, step)
-        total > 0 || error("No input files matched pattern '$(config.file_pattern)' in folder '$(config.folder)'")
+        ctx = L2Context(config, variables, spec, run, days, output_options, ds, nc_vars, zg, metadata, Ref(true))
+        total, successful = _run_l2_schedule!(acc, ctx, snapshots, windows, step)
         successful > 0 || error("No input files were successfully processed; failed files: $(total - successful)")
     finally
         _close_output_dataset!(ds, metadata)
     end
 
     if run.zarr_out !== nothing
-        _write_zarr_provenance!(run.zarr_out, config, metadata, run.command)
+        _write_zarr_provenance!(run.zarr_out, config, metadata, run.command, run.masks, run.min_weight, run.compute_std)
         consolidate_zarr!(run.zarr_out)
         run.zarr_meta === nothing ||
-            write_zarr_meta_json(run.zarr_meta, spec, config.grid_vars; epoch=run.zarr_epoch)
+            write_zarr_meta_json(run.zarr_meta, spec, variables; epoch=run.zarr_epoch)
         run.verbose && @info "Zarr store updated: $(run.zarr_out)"
     end
 
@@ -193,20 +213,28 @@ end
 
 _precision_attribute(T) = lowercase(string(T))
 
-function _run_l2_schedule!(acc, ctx, time_spec, snapshots, ::Nothing)
-    (; config, run) = ctx
+_l2_window(time_spec, d, ::Nothing) =
+    (d, d + time_spec.time_step * time_spec.oversample_temporal - Dates.Day(1))
+
+function _l2_window(time_spec, d, ::Dates.Day)
+    halfwidth = Dates.Day(time_spec.window_halfwidth_days)
+    (d - halfwidth, d + halfwidth)
+end
+
+function _run_l2_schedule!(acc, ctx, snapshots, windows, ::Nothing)
+    (; days, run) = ctx
     total = successful = 0
     p_time = _progress_bar(length(snapshots), "Time steps: ", run.progress)
     for (ct, d) in enumerate(snapshots)
         ProgressMeter.next!(p_time; showvalues=[(:Time, d)])
-        end_date = d + time_spec.time_step * time_spec.oversample_temporal - Dates.Day(1)
-        files = find_files_range(config.file_pattern, config.folder, d, end_date)
+        from, to = windows[ct]
+        files = _window_files(days, from, to)
         total += length(files)
 
         p_files = _progress_bar(length(files), "  Files: ", run.progress)
         _reset_reference!(acc)
         successful += _accumulate_l2_files!(acc, ctx, files, p_files; keep_mean_parts=false)
-        _emit_l2_snapshot!(ctx, finish!(acc), ct, d, d, end_date)
+        _emit_l2_snapshot!(ctx, finish!(acc), ct, d, from, to)
         reset!(acc)
     end
     total, successful
@@ -237,7 +265,8 @@ end
 
 function _emit_l2_snapshot!(ctx, arrays, ct, date, window_start, window_end)
     data, std, weights, overlap = arrays
-    _emit_l2_snapshot!(ctx.ds, ctx.nc_vars, ctx.zg, ctx.config, ctx.spec, ctx.output_options,
+    _emit_l2_snapshot!(ctx.ds, ctx.nc_vars, ctx.zg, ctx.variables, ctx.spec, ctx.output_options,
         data, std, weights, ctx.run.compute_std, ct, date;
-        window_start, window_end, overlap, zarr_epoch=ctx.run.zarr_epoch)
+        window_start, window_end, overlap, zarr_epoch=ctx.run.zarr_epoch,
+        min_weight=ctx.run.min_weight, masks=ctx.run.masks)
 end
