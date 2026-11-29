@@ -264,7 +264,7 @@ function _center_values(filepath::String, config::DataSourceConfig,
     transpose_data::Bool = Bool(get(config.options, "transpose_data", false))
 
     varpaths = collect(Base.values(config.grid_vars))
-    for derived in Base.values(config.derived), path in derived.inputs
+    for derived in Base.values(config.derived), path in _derived_paths(derived)
         path in varpaths || push!(varpaths, path)
     end
     arrays, quality = _read_numeric_arrays_from_file(filepath, varpaths, config.filters)
@@ -277,16 +277,13 @@ function _center_values(filepath::String, config::DataSourceConfig,
     end
 
     if !isempty(config.derived)
-        path_columns = Dict(path => i for (i, path) in enumerate(varpaths))
-        scratch = Matrix{T}(undef, n_pixels, 1)
-        function read_input(path)
-            column = path_columns[path]
-            column <= n_vars && return view(values, :, column)
-            _fill_center_column!(scratch, valid, idx, arrays[column], 1,
+        path_columns = Dict{String,Int}(path => i for (i, path) in enumerate(varpaths))
+        extra = Matrix{T}(undef, n_pixels, length(varpaths) - n_vars)
+        for column in (n_vars + 1):length(varpaths)
+            _fill_center_column!(extra, valid, idx, arrays[column], column - n_vars,
                                  scale, offset, fill_value, valid_min, valid_max, transpose_data)
-            view(scratch, :, 1)
         end
-        _fill_derived_columns!(values, config, read_input)
+        _fill_derived_columns!(values, config, _column_reader(values, extra, path_columns, n_vars))
         _mark_finite_center_rows!(valid, values, n_pixels, n_outputs)
     end
 

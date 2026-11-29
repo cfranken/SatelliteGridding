@@ -39,7 +39,8 @@ variable_masks = "independent"
 
 Each eligible sounding contributes its fractional footprint overlap to every
 field with a finite value. All-missing soundings are dropped. A derived field
-has its own mask and requires finite inputs and a finite result. For example,
+has its own mask and requires finite inputs, finite `valid_with` companion
+variables (when configured), and a finite result. For example,
 a sounding with valid `sif757` and missing `sif740` contributes to `sif757`
 only. With independent masks, rectangular automatic oversampling selects one
 sample count per file from the geometry- and filter-valid soundings before
@@ -257,10 +258,12 @@ generated from the tile ID in the filename.
 
 NetCDF group paths use `/` separators (e.g., `"PRODUCT/SUPPORT_DATA/GEOLOCATIONS/latitude_bounds"`).
 
-## `[grid]` Section (Required)
+## `[grid]` Section
 
 Maps output variable names to input NetCDF variable paths. The key becomes the
-variable name in the output NetCDF file.
+variable name in the output NetCDF file. At least one output variable must be
+defined across `[grid]` and `[derived]`; `[grid]` can be omitted when all
+outputs are defined in `[derived]`.
 
 ```toml
 [grid]
@@ -275,32 +278,86 @@ implicit column order.
 ## `[derived]` Section (Optional)
 
 Each `[derived.<output_name>]` defines an additional output from input variable
-paths, including paths into NetCDF groups. The available operation is `product`
-with two or more inputs. Inputs are multiplied in the listed order for each
-sounding before aggregation. A missing operand makes the product missing.
+paths, including paths into NetCDF groups. Derived fields appear after the
+`[grid]` fields, in name order, and use the same accumulation and output
+settings as the other science fields.
+
+### Operations
+
+| Operation | `inputs` | Value per sounding | Default metadata |
+|:----------|:---------|:-------------------|:-----------------|
+| `identity` | 1 path | Input value unchanged | Same configured `variable_attributes` as `[grid]` (with source `units` inherited by `_std`) |
+| `product` | 2 or more paths | Product of inputs in listed order; any missing operand makes the product missing | `long_name`: `"product of <input> and <input>"`; `units`: UDUNITS product of input units |
+
+For `product`, dimensionless inputs (such as `"1"` or `"n/a"`) drop out of the
+combined units (`"mW/m2/sr/nm"` times a dimensionless factor stays
+`"mW/m2/sr/nm"`). When multiplying multiple dimensional factors, terms
+containing division are parenthesized, as in `"(mW/m2/sr/nm) s"`. Units are
+omitted when an input has no units. Use `[metadata.overrides.<output_name>]`
+to override `units` or `long_name` for any derived field.
+
+### Companion validity (`valid_with`)
+
+Any derived entry accepts an optional `valid_with = ["path", ...]`, a non-empty
+list of input variable paths. A sounding's derived value is treated as missing
+(`NaN`) unless every `valid_with` variable is finite for that sounding (after
+the same fill, scale, and offset decoding used for science variables), in
+addition to the operation's own missing-value rule. Variables already read for
+`[grid]` or other derived inputs are reused without re-reading.
+
+`valid_with` tests finiteness on the `Float64`-decoded value before any
+narrowing to an accumulator or output type (sequential shared-mask and center
+gridding decode in the grid precision). Under `variable_masks = "shared"` (the
+default) and in center gridding, a missing derived value removes the whole
+sounding from every output field, so `valid_with` acts as a row filter there.
+In center gridding, the `[options]`/`[center]` `scale_factor`, `add_offset`,
+`fill_value`, `valid_min`, and `valid_max` settings apply to companion variables
+as well.
+
+When `valid_with` is set, NetCDF and Zarr record it on the derived field as the
+`satellitegridding_valid_with` attribute (paths joined with `"; "`), and Zarr
+also stores the list under `processing_provenance.valid_with`.
+
+### Uncertainty example
+
+Under `variable_masks = "independent"`, a retrieval and its uncertainty (such as
+OCO-2 Lite `SIF_740nm` and `SIF_Uncertainty_740nm`) can have mismatched missing
+soundings. Mutually pairing each retrieval with its uncertainty via `valid_with`
+gives both fields the exact same sounding mask and weights without dropping the
+sounding from `sif757`:
 
 ```toml
-[derived.daily_uncertainty]
+[grid]
+sif757 = "SIF_757nm"
+
+[derived.sif740]
+operation = "identity"
+inputs = ["SIF_740nm"]
+valid_with = ["SIF_Uncertainty_740nm"]
+
+[derived.sif740_uncertainty]
+operation = "identity"
+inputs = ["SIF_Uncertainty_740nm"]
+valid_with = ["SIF_740nm"]
+
+[derived.sif740_daily]
+operation = "identity"
+inputs = ["Daily_SIF_740nm"]
+valid_with = ["SIF_Uncertainty_740nm", "Science/daily_correction_factor"]
+
+[derived.sif740_daily_uncertainty]
 operation = "product"
 inputs = ["SIF_Uncertainty_740nm", "Science/daily_correction_factor"]
+valid_with = ["Daily_SIF_740nm"]
 ```
 
-Derived fields appear after the `[grid]` fields, in name order. They use the same
-accumulation and output settings as the other science fields. A product's
-default `long_name` is "product of <input> and <input>"; its default units join
-the inputs' units in UDUNITS product notation (`"mW/m2/sr/nm"` times a
-dimensionless factor stays `"mW/m2/sr/nm"`). When multiplying multiple dimensional
-factors, terms containing division are parenthesized, as in `"(mW/m2/sr/nm) s"`.
-Units are omitted when an input has no units. Use
-`[metadata.overrides.<output_name>]` for different values.
-
-The gridded `daily_uncertainty` in this example is the weighted mean
+The gridded `sif740_daily_uncertainty` in this example is the weighted mean
 single-sounding uncertainty `mean_σ`. It equals the error of the cell mean
 when sounding errors are fully positively correlated (ρ = 1). The
-`daily_uncertainty_std` field measures the spread `std_σ` of the single-sounding
-uncertainties. For uncorrelated sounding errors, the cell-mean random error
-is `sqrt(sum(wᵢ² σᵢ²))/n`. When the moments weighted by `wᵢ` also describe
-the uncertainties weighted by `wᵢ²`, this is approximately
+`sif740_daily_uncertainty_std` field measures the spread `std_σ` of the
+single-sounding uncertainties. For uncorrelated sounding errors, the cell-mean
+random error is `sqrt(sum(wᵢ² σᵢ²))/n`. When the moments weighted by `wᵢ` also
+describe the uncertainties weighted by `wᵢ²`, this is approximately
 `sqrt((mean_σ² + std_σ²) / N_eff)`, where `N_eff = n² / sum_w2`.
 Use the weight sum and `sum_w2` linked to the uncertainty field under
 independent masks.

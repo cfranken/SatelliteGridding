@@ -203,11 +203,7 @@ function _prepare_l2_observations(fin, config, spec::AbstractGridSpec{T}, method
         copyto!(view(values, :, column), read_input(path))
     end
     if !isempty(config.derived)
-        path_columns = Dict(path => i for (i, path) in enumerate(Base.values(config.grid_vars)))
-        _fill_derived_columns!(values, config, path -> begin
-            column = get(path_columns, path, nothing)
-            column === nothing ? read_input(path) : view(values, :, column)
-        end)
+        _prepare_derived_columns!(values, fin, config, idx, size(lat_bounds, 1))
     end
     lat = lat_center[idx]
     lon = lon_center[idx]
@@ -274,11 +270,46 @@ function _select_l2_values(fin, path, value_type, idx, n_soundings)
     view(data, idx)
 end
 
+function _column_reader(values::Matrix{T}, extra::Matrix{T},
+                        path_columns::Dict{String,Int}, n_grid::Int) where {T}
+    path -> begin
+        column = path_columns[path]
+        column <= n_grid ? view(values, :, column) : view(extra, :, column - n_grid)
+    end
+end
+
+function _extra_derived_paths(config, path_columns)
+    extra_paths = String[]
+    for derived in Base.values(config.derived), path in _derived_paths(derived)
+        haskey(path_columns, path) || path in extra_paths || push!(extra_paths, path)
+    end
+    extra_paths
+end
+
+function _prepare_derived_columns!(values::Matrix{T}, fin, config, idx, n_soundings) where {T}
+    n_grid = length(config.grid_vars)
+    path_columns = Dict{String,Int}(path => i for (i, path) in enumerate(Base.values(config.grid_vars)))
+    extra_paths = _extra_derived_paths(config, path_columns)
+    extra = Matrix{T}(undef, length(idx), length(extra_paths))
+    for (column, path) in enumerate(extra_paths)
+        path_columns[path] = n_grid + column
+        copyto!(view(extra, :, column), _select_l2_values(fin, path, T, idx, n_soundings))
+    end
+    _fill_derived_columns!(values, config, _column_reader(values, extra, path_columns, n_grid))
+end
+
 function _fill_derived_columns!(values, config, read_input)
     offset = length(config.grid_vars)
     for (column, derived) in enumerate(Base.values(config.derived))
-        _derive!(view(values, :, offset + column), derived.operation, derived.inputs, read_input)
+        result = view(values, :, offset + column)
+        _derive!(result, derived.operation, derived.inputs, read_input)
+        _apply_valid_with!(result, derived.valid_with, read_input)
     end
+    nothing
+end
+
+function _derive!(result, ::Identity, inputs, read_input)
+    copyto!(result, read_input(only(inputs)))
     nothing
 end
 
@@ -286,6 +317,20 @@ function _derive!(result, ::Product, inputs, read_input)
     copyto!(result, read_input(first(inputs)))
     for input in Iterators.drop(inputs, 1)
         result .*= read_input(input)
+    end
+    nothing
+end
+
+function _apply_valid_with!(result, valid_with, read_input)
+    for path in valid_with
+        _mask_by_finite!(result, read_input(path))
+    end
+    nothing
+end
+
+function _mask_by_finite!(result::AbstractVector{T}, companion::AbstractVector) where {T}
+    @inbounds for i in eachindex(result, companion)
+        isfinite(companion[i]) || (result[i] = T(NaN))
     end
     nothing
 end

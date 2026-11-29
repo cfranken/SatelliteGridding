@@ -210,6 +210,12 @@ function _write_zarr_provenance!(path, config::DataSourceConfig, metadata::Input
         provenance["variable_masks"] = policy
         provenance["min_weight"] = min_weight
         provenance["filters"] = [_format_filter_rule(r) for r in config.filters]
+        derived = get(config.derived, name, nothing)
+        if derived !== nothing && !isempty(derived.valid_with)
+            provenance["valid_with"] = copy(derived.valid_with)
+        else
+            delete!(provenance, "valid_with")
+        end
         if source_files !== nothing
             lists = get!(provenance, "input_file_lists", Any[])
             source_files in lists || push!(lists, source_files)
@@ -220,6 +226,7 @@ function _write_zarr_provenance!(path, config::DataSourceConfig, metadata::Input
         for key in _SOURCE_STORAGE_ATTRIBUTES
             pop!(attrs, key, nothing)
         end
+        pop!(attrs, _DERIVED_VALID_WITH, nothing)
         variable_attributes === nothing || merge!(attrs, variable_attributes)
         open(file, "w") do io
             JSON.print(io, attrs)

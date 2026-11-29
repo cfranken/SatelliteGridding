@@ -311,8 +311,310 @@ function _test_sif_gaps_writers(backend=nothing)
     end
 end
 
+function _test_derived_valid_with(backends; gpu=false)
+    S = SatelliteGridding
+    mktempdir(mkpath(joinpath(@__DIR__, "..", ".scratch"))) do dir
+        date = Date(_MASK_TEST_DAY)
+        input_path = joinpath(dir, "oco2_sif_$date.nc")
+        # Cells: (1,1) = lon[0,1],lat[0,1]; (1,2) = lon[0,1],lat[1,2]; (2,1) = lon[1,2],lat[0,1].
+        cell11 = (0.1, 0.4, 0.2, 0.6)
+        cell21 = (1.2, 1.6, 0.2, 0.6)
+        straddle_y = (0.2, 0.5, 0.75, 1.25) # straddles (1,1) and (1,2) only
+        footprints = [cell11, cell11, cell21, straddle_y, cell11]
+        Dataset(input_path, "c") do ds
+            defDim(ds, "sounding", length(footprints))
+            defDim(ds, "corner", 4)
+            for (name, lo, hi) in (("lon", first.(footprints), getindex.(footprints, 2)),
+                                   ("lat", getindex.(footprints, 3), last.(footprints)))
+                corners = name == "lat" ? hcat(lo, lo, hi, hi) : hcat(lo, hi, hi, lo)
+                defVar(ds, name, Float64, ("sounding",))[:] = (lo .+ hi) ./ 2
+                defVar(ds, name * "_bounds", Float64, ("sounding", "corner"))[:, :] = corners
+            end
+            defVar(ds, "Quality_Flag", Int32, ("sounding",))[:] = Int32[0, 0, 0, 0, 1]
+            defVar(ds, "SIF_757nm", Float64, ("sounding",);
+                   attrib=["units" => "W m-2 sr-1 um-1", "long_name" => "SIF 757nm",
+                           "satellitegridding_valid_with" => "stale"]).var[:] =
+                [1.0, 3.0, 5.0, 2.0, 99.0]
+            # Soundings 2 and 3 have missing 740 nm SIF with finite 740 nm uncertainty.
+            defVar(ds, "SIF_740nm", Float64, ("sounding",);
+                   attrib=["units" => "W m-2 sr-1 um-1", "long_name" => "SIF 740nm"]).var[:] =
+                [0.8, NCDatasets.NC_FILL_DOUBLE, NaN, 1.2, 99.0]
+            defVar(ds, "SIF_Uncertainty_740nm", Float64, ("sounding",);
+                   attrib=["units" => "W m-2 sr-1 um-1",
+                           "long_name" => "SIF 740nm 1-sigma uncertainty",
+                           "description" => "1-sigma retrieval uncertainty",
+                           "standard_name" => "sif_uncertainty",
+                           "custom_meta" => "retained"]).var[:] =
+                [0.2, 0.9, 0.4, 0.6, 99.0]
+            defVar(ds, "unattributed_var", Float64, ("sounding",)).var[:] =
+                [10.0, 20.0, 30.0, 40.0, 50.0]
+            science = defGroup(ds, "Science")
+            corr = defVar(science, "daily_correction_factor", Int16, ("sounding",);
+                          attrib=["scale_factor" => 0.25f0, "units" => "n/a",
+                                  "missing_value" => Int16(-9999)])
+            corr.var[:] = Int16[2, 4, 2, 4, 2] # decoded: [0.5, 1.0, 0.5, 1.0, 0.5]
+            comp = defVar(science, "companion_flag", Int16, ("sounding",);
+                          fillvalue=Int16(-999), attrib=["scale_factor" => 0.1f0])
+            comp.var[:] = Int16[10, 10, 10, -999, 10] # sounding 4 missing via packed _FillValue
+        end
+
+        config_path = joinpath(dir, "valid_with.toml")
+        write(config_path, """
+            filePattern = "oco2_sif_YYYY-MM-DD.nc"
+            folder = "$dir"
+            [basic]
+            lat = "lat"
+            lon = "lon"
+            lat_bnd = "lat_bounds"
+            lon_bnd = "lon_bounds"
+            [grid]
+            sif757 = "SIF_757nm"
+            sif740 = "SIF_740nm"
+            [filter]
+            Quality_Flag = "== 0"
+            [options]
+            variable_masks = "independent"
+            [output]
+            precision = "float64"
+            fill_value = nan
+            significant_digits_mean = "none"
+            significant_digits_std = "none"
+            compression = "none"
+            statistics = ["sum_w2", "n_soundings"]
+            [metadata]
+            variable_attributes = ["units", "long_name", "satellitegridding_valid_with"]
+            [derived.sif740_uncertainty]
+            operation = "identity"
+            inputs = ["SIF_Uncertainty_740nm"]
+            valid_with = ["SIF_740nm"]
+            [derived.daily_sif740_uncertainty]
+            operation = "product"
+            inputs = ["SIF_Uncertainty_740nm", "Science/daily_correction_factor"]
+            valid_with = ["SIF_740nm", "Science/companion_flag"]
+            [derived.sif740_uncertainty_override]
+            operation = "identity"
+            inputs = ["SIF_Uncertainty_740nm"]
+            valid_with = ["SIF_740nm"]
+            [derived.plain_identity]
+            operation = "identity"
+            inputs = ["unattributed_var"]
+            [metadata.overrides.sif740_uncertainty_override]
+            units = "custom_u"
+            long_name = "Custom uncertainty"
+            """)
+        config = load_config(config_path)
+        spec = GridSpec(lat_min=0.0, lat_max=2.0, lon_min=0.0, lon_max=2.0, dlat=1.0, dlon=1.0)
+        times = TimeSpec(_MASK_TEST_DAY, _MASK_TEST_DAY, Day(1))
+
+        for (i, backend) in enumerate(backends)
+            nc = joinpath(dir, "out_$i.nc")
+            store = joinpath(dir, "out_$i.zarr")
+            grid_l2(config, spec, times; outfile=nc, zarr_out=store, zarr_epoch=date,
+                    backend, compute_std=true, n_oversample=4, progress=false, verbose=false)
+            gz = zopen(store, "r")
+            Dataset(nc) do ds
+                # sif740_uncertainty weights and overlap stats match sif740 exactly.
+                for role in ("n", "sum_w2", "n_soundings")
+                    @test isequal(ds["$(role)_sif740_uncertainty"].var[:], ds["$(role)_sif740"].var[:])
+                    @test isequal(gz["$(role)_sif740_uncertainty"][:, :, 1], gz["$(role)_sif740"][:, :, 1])
+                end
+                # Orphan cell (2,1): sif757 keeps sounding 3; sif740 and sif740_uncertainty are empty.
+                @test ds["n_sif757"][2, 1, 1] == 1.0
+                @test ds["sif757"][2, 1, 1] == 5.0
+                @test ds["n_sif740"][2, 1, 1] == 0.0
+                @test ds["n_sif740_uncertainty"][2, 1, 1] == 0.0
+                @test isnan(ds["sif740"].var[2, 1, 1])
+                @test isnan(ds["sif740_uncertainty"].var[2, 1, 1])
+                # Cell (1,1): sounding 2 excluded from sif740 and sif740_uncertainty, kept by sif757.
+                w_straddle_11 = ds["n_sif740"][1, 1, 1] - 1.0
+                @test w_straddle_11 ≈ 0.5
+                @test ds["n_sif757"][1, 1, 1] ≈ 2.0 + w_straddle_11
+                @test ds["sif740_uncertainty"][1, 1, 1] ≈ (1.0 * 0.2 + w_straddle_11 * 0.6) / (1.0 + w_straddle_11)
+                @test ds["sif740_uncertainty"][1, 2, 1] ≈ 0.6
+                # product + valid_with (multiple companions, including packed _FillValue): only sounding 1 passes.
+                @test ds["n_daily_sif740_uncertainty"][1, 1, 1] == 1.0
+                @test ds["n_daily_sif740_uncertainty"][1, 2, 1] == 0.0
+                @test ds["n_daily_sif740_uncertainty"][2, 1, 1] == 0.0
+                @test ds["daily_sif740_uncertainty"][1, 1, 1] ≈ 0.1
+                @test isnan(ds["daily_sif740_uncertainty"].var[1, 2, 1])
+                # Identity metadata unchanged, override applied, unattributed input stays unattributed.
+                @test ds["sif740_uncertainty"].attrib["units"] == "W m-2 sr-1 um-1"
+                @test ds["sif740_uncertainty"].attrib["long_name"] == "SIF 740nm 1-sigma uncertainty"
+                @test ds["sif740_uncertainty_std"].attrib["units"] == "W m-2 sr-1 um-1"
+                @test ds["sif740_uncertainty_override"].attrib["units"] == "custom_u"
+                @test ds["sif740_uncertainty_override"].attrib["long_name"] == "Custom uncertainty"
+                @test ds["sif740_uncertainty_override_std"].attrib["units"] == "custom_u"
+                @test ds["daily_sif740_uncertainty"].attrib["units"] == "W m-2 sr-1 um-1"
+                @test !haskey(ds["plain_identity"].attrib, "units")
+                @test !haskey(ds["plain_identity"].attrib, "long_name")
+                @test !haskey(ds["plain_identity"].attrib, "satellitegridding_valid_with")
+                # Provenance recorded on derived fields with valid_with, not copied from stale source attrs.
+                @test ds["sif740_uncertainty"].attrib["satellitegridding_valid_with"] == "SIF_740nm"
+                @test ds["daily_sif740_uncertainty"].attrib["satellitegridding_valid_with"] ==
+                      "SIF_740nm; Science/companion_flag"
+                @test !haskey(ds["sif757"].attrib, "satellitegridding_valid_with")
+                @test !haskey(ds["sif740"].attrib, "satellitegridding_valid_with")
+                # Zarr metadata and provenance match NetCDF.
+                @test gz["sif740_uncertainty"].attrs["units"] == "W m-2 sr-1 um-1"
+                @test gz["sif740_uncertainty"].attrs["long_name"] == "SIF 740nm 1-sigma uncertainty"
+                @test gz["sif740_uncertainty"].attrs["satellitegridding_valid_with"] == "SIF_740nm"
+                @test gz["sif740_uncertainty"].attrs["processing_provenance"]["valid_with"] == ["SIF_740nm"]
+                @test gz["daily_sif740_uncertainty"].attrs["satellitegridding_valid_with"] ==
+                      "SIF_740nm; Science/companion_flag"
+                @test gz["daily_sif740_uncertainty"].attrs["processing_provenance"]["valid_with"] ==
+                      ["SIF_740nm", "Science/companion_flag"]
+                @test !haskey(gz["sif757"].attrs, "satellitegridding_valid_with")
+                @test !haskey(gz["sif757"].attrs["processing_provenance"], "valid_with")
+                @test !haskey(gz["plain_identity"].attrs, "satellitegridding_valid_with")
+                @test !haskey(gz["plain_identity"].attrs["processing_provenance"], "valid_with")
+            end
+        end
+
+        # Verify input reuse (grid paths skipped; shared derived/valid_with paths read once).
+        grid_cols = Dict(path => i for (i, path) in enumerate(Base.values(config.grid_vars)))
+        extra_paths = S._extra_derived_paths(config, grid_cols)
+        @test !("SIF_740nm" in extra_paths)
+        @test Set(extra_paths) == Set(["SIF_Uncertainty_740nm", "Science/daily_correction_factor",
+                                       "Science/companion_flag", "unattributed_var"])
+        @test length(extra_paths) == 4
+
+        # Verify column reader type stability and non-finite companion masking (Inf, -Inf, NaN).
+        grid_vals = [1.0 NaN; 2.0 3.0; 4.0 Inf; 5.0 -Inf]
+        extra = [10.0 0.5; 20.0 1.5; 30.0 2.5; 40.0 3.5]
+        cols = Dict("a" => 1, "b" => 2, "c" => 3, "d" => 4)
+        reader = S._column_reader(grid_vals, extra, cols, 2)
+        @test @inferred(reader("a")) == view(grid_vals, :, 1)
+        @test @inferred(reader("c")) == view(extra, :, 1)
+        out = zeros(4)
+        @inferred S._derive!(out, S.Identity(), ["c"], reader)
+        @test out == [10.0, 20.0, 30.0, 40.0]
+        @inferred S._apply_valid_with!(out, ["b"], reader)
+        @test isnan(out[1]) && out[2] == 20.0 && isnan(out[3]) && isnan(out[4])
+
+        # Additive Zarr provenance clears valid_with when a subsequent run removes it or moves the field to [grid].
+        if !gpu
+            additive_store = joinpath(dir, "additive_valid_with.zarr")
+            additive_nc = joinpath(dir, "additive_valid_with.nc")
+            base_basic = Dict("lat" => "lat", "lon" => "lon", "lat_bnd" => "lat_bounds", "lon_bnd" => "lon_bounds")
+            zarr_opts = Dict{String,Any}(
+                "variable_masks" => "independent",
+                "output" => Dict("precision" => "float64", "fill_value" => NaN,
+                                 "significant_digits_mean" => "none", "significant_digits_std" => "none",
+                                 "compression" => "none"),
+            )
+            cfg_with = DataSourceConfig(base_basic, OrderedDict("sif757" => "SIF_757nm"),
+                                        [FilterRule("Quality_Flag", :eq, 0)], "oco2_sif_YYYY-MM-DD.nc", dir,
+                                        copy(zarr_opts),
+                                        OrderedDict(
+                                            "unc_dropped" => S.DerivedVariable(S.Identity(), ["SIF_Uncertainty_740nm"], ["SIF_740nm"]),
+                                            "unc_moved" => S.DerivedVariable(S.Identity(), ["SIF_Uncertainty_740nm"], ["SIF_740nm"]),
+                                        ))
+            grid_l2(cfg_with, spec, times; outfile=additive_nc, zarr_out=additive_store, zarr_epoch=date,
+                    compute_std=true, n_oversample=4, progress=false, verbose=false)
+            gz1 = zopen(additive_store, "r")
+            for name in ("unc_dropped", "unc_moved")
+                @test gz1[name].attrs["satellitegridding_valid_with"] == "SIF_740nm"
+                @test gz1[name].attrs["processing_provenance"]["valid_with"] == ["SIF_740nm"]
+            end
+
+            cfg_without = DataSourceConfig(base_basic,
+                                           OrderedDict("sif757" => "SIF_757nm", "unc_moved" => "SIF_Uncertainty_740nm"),
+                                           [FilterRule("Quality_Flag", :eq, 0)], "oco2_sif_YYYY-MM-DD.nc", dir,
+                                           copy(zarr_opts),
+                                           OrderedDict("unc_dropped" => S.DerivedVariable(S.Identity(), ["SIF_Uncertainty_740nm"])))
+            grid_l2(cfg_without, spec, times; outfile=additive_nc, zarr_out=additive_store, zarr_epoch=date,
+                    compute_std=true, n_oversample=4, progress=false, verbose=false)
+            gz2 = zopen(additive_store, "r")
+            for name in ("unc_dropped", "unc_moved")
+                @test !haskey(gz2[name].attrs, "satellitegridding_valid_with")
+                @test !haskey(gz2[name].attrs["processing_provenance"], "valid_with")
+            end
+
+            # Identity metadata parity with [grid]: copies configured variable_attributes,
+            # omits units on the mean when excluded, and retains source_units on _std.
+            parity_opts = copy(zarr_opts)
+            parity_opts["metadata"] = Dict("variable_attributes" =>
+                ["long_name", "description", "standard_name", "custom_meta"])
+            parity_cfg = DataSourceConfig(base_basic, OrderedDict("unc_grid" => "SIF_Uncertainty_740nm"),
+                                          [FilterRule("Quality_Flag", :eq, 0)], "oco2_sif_YYYY-MM-DD.nc", dir,
+                                          parity_opts,
+                                          OrderedDict("unc_identity" => S.DerivedVariable(
+                                              S.Identity(), ["SIF_Uncertainty_740nm"], ["SIF_740nm"]),
+                                                      "unc_product" => S.DerivedVariable(
+                                              S.Product(), ["SIF_Uncertainty_740nm",
+                                                            "Science/daily_correction_factor"])))
+            parity_nc = joinpath(dir, "parity.nc")
+            parity_store = joinpath(dir, "parity.zarr")
+            grid_l2(parity_cfg, spec, times; outfile=parity_nc, zarr_out=parity_store, zarr_epoch=date,
+                    compute_std=true, n_oversample=4, progress=false, verbose=false)
+            gz_parity = zopen(parity_store, "r")
+            Dataset(parity_nc) do ds
+                for key in ("long_name", "description", "standard_name", "custom_meta")
+                    @test ds["unc_identity"].attrib[key] == ds["unc_grid"].attrib[key]
+                    @test gz_parity["unc_identity"].attrs[key] == gz_parity["unc_grid"].attrs[key]
+                end
+                @test !haskey(ds["unc_grid"].attrib, "units")
+                @test !haskey(ds["unc_identity"].attrib, "units")
+                @test !haskey(gz_parity["unc_grid"].attrs, "units")
+                @test !haskey(gz_parity["unc_identity"].attrs, "units")
+                @test ds["unc_grid_std"].attrib["units"] == "W m-2 sr-1 um-1"
+                @test ds["unc_identity_std"].attrib["units"] == "W m-2 sr-1 um-1"
+                @test gz_parity["unc_grid_std"].attrs["units"] == "W m-2 sr-1 um-1"
+                @test gz_parity["unc_identity_std"].attrs["units"] == "W m-2 sr-1 um-1"
+                # A product follows the same selection: no units on the mean, derived units on _std.
+                @test !haskey(ds["unc_product"].attrib, "units")
+                @test !haskey(gz_parity["unc_product"].attrs, "units")
+                @test ds["unc_product_std"].attrib["units"] == "W m-2 sr-1 um-1"
+                @test gz_parity["unc_product_std"].attrs["units"] == "W m-2 sr-1 um-1"
+            end
+
+            # Under default shared masks, a missing valid_with companion drops the whole sounding from all fields.
+            shared_opts = Dict{String,Any}(
+                "output" => Dict("precision" => "float64", "fill_value" => NaN,
+                                 "significant_digits_mean" => "none", "significant_digits_std" => "none",
+                                 "compression" => "none"),
+            )
+            shared_unmasked = DataSourceConfig(base_basic, OrderedDict("sif757" => "SIF_757nm"),
+                                               [FilterRule("Quality_Flag", :eq, 0)], "oco2_sif_YYYY-MM-DD.nc", dir,
+                                               copy(shared_opts),
+                                               OrderedDict("sif740_unc" => S.DerivedVariable(S.Identity(), ["SIF_Uncertainty_740nm"])))
+            shared_masked = DataSourceConfig(base_basic, OrderedDict("sif757" => "SIF_757nm"),
+                                             [FilterRule("Quality_Flag", :eq, 0)], "oco2_sif_YYYY-MM-DD.nc", dir,
+                                             copy(shared_opts),
+                                             OrderedDict("sif740_unc" => S.DerivedVariable(
+                                                 S.Identity(), ["SIF_Uncertainty_740nm"], ["SIF_740nm"])))
+            for (k, backend) in enumerate(backends)
+                nc_unmasked = joinpath(dir, "shared_unmasked_$k.nc")
+                nc_masked = joinpath(dir, "shared_masked_$k.nc")
+                grid_l2(shared_unmasked, spec, times; outfile=nc_unmasked, backend,
+                        n_oversample=4, progress=false, verbose=false)
+                grid_l2(shared_masked, spec, times; outfile=nc_masked, backend,
+                        n_oversample=4, progress=false, verbose=false)
+                Dataset(nc_unmasked) do ds_u
+                    Dataset(nc_masked) do ds_m
+                        @test ds_u.attrib["variable_masks"] == ds_m.attrib["variable_masks"] == "shared"
+                        # Without valid_with: soundings 1, 2, 3, 4 all pass.
+                        @test ds_u["n"][1, 1, 1] ≈ 2.5
+                        @test ds_u["n"][2, 1, 1] == 1.0
+                        @test ds_u["sif757"][1, 1, 1] ≈ (1.0 + 3.0 + 0.5 * 2.0) / 2.5
+                        @test ds_u["sif757"][2, 1, 1] == 5.0
+                        # With valid_with = ["SIF_740nm"]: soundings 2 and 3 drop from every field.
+                        @test ds_m["n"][1, 1, 1] ≈ 1.5
+                        @test ds_m["n"][2, 1, 1] == 0.0
+                        @test ds_m["sif757"][1, 1, 1] ≈ (1.0 + 0.5 * 2.0) / 1.5
+                        @test isnan(ds_m["sif757"].var[2, 1, 1])
+                        @test ds_m["sif740_unc"][1, 1, 1] ≈ (0.2 + 0.5 * 0.6) / 1.5
+                        @test isnan(ds_m["sif740_unc"].var[2, 1, 1])
+                    end
+                end
+            end
+        end
+    end
+end
+
 @testset "Independent masks, SIF gaps and writers" begin
     _test_sif_gaps_writers()
+    _test_derived_valid_with((nothing, CPU()))
 end
 
 @testset "Variable masks on CUDA" begin
@@ -330,6 +632,7 @@ end
         Base.invokelatest(_test_mask_equivalence, ((backend, Float64), (backend, Float32)); gpu=true)
         Base.invokelatest(_test_mask_float32_overflow, ((backend, Float32),))
         Base.invokelatest(_test_sif_gaps_writers, backend)
+        Base.invokelatest(_test_derived_valid_with, (backend,); gpu=true)
     else
         @test_skip available
     end

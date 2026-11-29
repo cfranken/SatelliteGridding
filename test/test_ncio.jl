@@ -81,6 +81,49 @@
         end
     end
 
+    @testset "Mismatched float missing_value and _FillValue types" begin
+        S = SatelliteGridding
+        mktempdir(mkpath(joinpath(@__DIR__, "..", ".scratch"))) do dir
+            path = joinpath(dir, "float_sentinels.nc")
+            Dataset(path, "c") do ds
+                defDim(ds, "x", 5)
+                v_scalar = defVar(ds, "f32_scalar_f64", Float32, ("x",);
+                                  attrib=["missing_value" => -9.0e30])
+                v_scalar.var[:] = Float32[1.5f0, -9.0f30, 2.5f0, 0.0f0, -1.0f0]
+                v_vec = defVar(ds, "f32_vec_f64", Float32, ("x",);
+                               attrib=["missing_value" => Float64[-9.0e30, -999.9, 1.0e100, 1.0e-100]])
+                v_vec.var[:] = Float32[0.0f0, -9.0f30, -999.9f0, Inf32, 2.5f0]
+                v_f64 = defVar(ds, "f64_scalar_f32", Float64, ("x",);
+                               attrib=["missing_value" => -9.0f30])
+                v_f64.var[:] = Float64[1.0, Float64(-9.0f30), 3.0, 4.0, 5.0]
+            end
+            names = ("f32_scalar_f64", "f32_vec_f64", "f64_scalar_f32")
+            expected = (Float32[1.5f0, NaN32, 2.5f0, 0.0f0, -1.0f0],
+                        Float32[0.0f0, NaN32, NaN32, Inf32, 2.5f0],
+                        Float64[1.0, NaN, 3.0, 4.0, 5.0])
+            inputs = S._system_netcdf_lib() === nothing ? (path,) :
+                     (path, cp(path, joinpath(dir, "routed.hdf")))
+            for input in inputs
+                arrays, filters = S._read_numeric_arrays_from_file(
+                    input, names, [FilterRule("f32_scalar_f64", :lt, 10.0)])
+                @test all(isequal.(arrays, expected))
+                @test filters[1] == Bool[true, false, true, true, true]
+            end
+            # Mismatched-type float _FillValue and NaN missing_value via direct decoder.
+            fill_attrs = Dict("_FillValue" => -9.0e30, "missing_value" => Float64[NaN, -999.9])
+            decoded = S._decode_numeric_storage(S._decode_nc_storage,
+                                                Float32[1.0f0, -9.0f30, -999.9f0, NaN32, Inf32],
+                                                k -> get(fill_attrs, k, nothing), () -> false, false)
+            @test isequal(decoded, Float32[1.0f0, NaN32, NaN32, NaN32, Inf32])
+            # Integer sentinels beyond Float32's exact range match as stored on a float variable.
+            int_attrs = Dict("missing_value" => Int32[-999_999_999, -2147483647])
+            decoded = S._decode_numeric_storage(S._decode_nc_storage,
+                                                Float32[1.0f0, Float32(-999_999_999), Float32(-2147483647)],
+                                                k -> get(int_attrs, k, nothing), () -> false, false)
+            @test isequal(decoded, Float32[1.0f0, NaN32, NaN32])
+        end
+    end
+
     @testset "Bounds have one canonical orientation, including four soundings" begin
         mktempdir() do dir
             for n in (3, 4, 5), vertex_first in (false, true), grouped in (false, true)

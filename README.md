@@ -242,8 +242,8 @@ sif_743 = "PRODUCT/SIF_743"
 | Section | Required | Description |
 |:--------|:---------|:------------|
 | `[basic]` | required for `l2`; optional for `center` | Variable paths for `lat`, `lon`, `lat_bnd`, `lon_bnd`, and optional circular `radius`. Center mode only needs `lat`/`lon`, and MODIS can use generated sinusoidal geolocation instead |
-| `[grid]` | yes | Output name → input variable path. All listed variables are gridded |
-| `[derived]` | no | Additional outputs computed per sounding before gridding |
+| `[grid]` | unless `[derived]` is set | Output name → input variable path. All listed variables are gridded |
+| `[derived]` | no | Additional outputs computed per sounding before gridding (may be the only outputs) |
 | `[filter]` | no | Quality filters using string expressions (see below) |
 | `[center]` | no | Scale/fill options, MODIS pixel count, and explicit vegetation-index band roles for center gridding |
 | `[circle]` | no | Circular-footprint options: scalar `radius` and `radius_unit` (`degrees`, `km`, or `m`) |
@@ -259,15 +259,36 @@ to a gridding entry point. Files are assigned to their listed UTC days and
 accumulated in list order. Each file can appear only once across the mapping.
 Missing or empty files raise an error when listed for a day covered by the run.
 
-To grid daily-scaled SIF uncertainty, multiply the input variables before
-averaging. The output follows the `[grid]` fields. Its default long name lists the
-input names, and its units combine the inputs' dimensional factors.
-Set either attribute in `[metadata.overrides.daily_uncertainty]`.
+Use `[derived.<name>]` to compute per-sounding outputs before averaging
+(`identity` for a single input or `product` for two or more inputs). Set
+`valid_with` to require companion variables to be finite on the `Float64`-decoded
+values before narrowing, so paired retrievals and uncertainties share identical
+masks under `variable_masks = "independent"`. Under shared masks or center
+gridding, a missing derived value drops the whole sounding from every field (so
+`valid_with` acts as a row filter), and center gridding applies `[options]`
+scaling and range checks to companions too. Set custom `units` or `long_name` in
+`[metadata.overrides.<name>]`.
 
 ```toml
-[derived.daily_uncertainty]
+[derived.sif740]
+operation = "identity"
+inputs = ["SIF_740nm"]
+valid_with = ["SIF_Uncertainty_740nm"]
+
+[derived.sif740_uncertainty]
+operation = "identity"
+inputs = ["SIF_Uncertainty_740nm"]
+valid_with = ["SIF_740nm"]
+
+[derived.sif740_daily]
+operation = "identity"
+inputs = ["Daily_SIF_740nm"]
+valid_with = ["SIF_Uncertainty_740nm", "Science/daily_correction_factor"]
+
+[derived.sif740_daily_uncertainty]
 operation = "product"
 inputs = ["SIF_Uncertainty_740nm", "Science/daily_correction_factor"]
+valid_with = ["Daily_SIF_740nm"]
 ```
 
 ### Output size and missing values

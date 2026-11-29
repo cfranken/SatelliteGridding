@@ -145,6 +145,7 @@ end
 
 _hdf4_sds_order(raw) = ndims(raw) > 1 ? permutedims(raw, reverse(ntuple(identity, ndims(raw)))) : raw
 
+_matches_storage_code(x, ::Nothing) = false
 _matches_storage_code(x, code) = (code isa AbstractFloat && isnan(code)) ? isnan(x) : x == code
 _is_storage_missing(x, fill, missing_values) =
     _matches_storage_code(x, fill) || any(code -> _matches_storage_code(x, code), missing_values)
@@ -167,6 +168,14 @@ function _unsigned_code(::Type{T}, code::Signed) where {T<:Unsigned}
     typemin(signed(T)) <= code < 0 ? reinterpret(T, signed(T)(code)) : code
 end
 
+_storage_code(::Type, code) = code
+function _storage_code(::Type{T}, code::Real) where {T<:AbstractFloat}
+    isfinite(code) || return T(code)
+    converted = T(code)
+    # Match values as stored in `T`, without turning out-of-range finite codes into Inf or 0.
+    isfinite(converted) && (iszero(code) || !iszero(converted)) ? converted : nothing
+end
+
 _storage_missing_values(::Nothing) = ()
 _storage_missing_values(code::Number) = (code,)
 _storage_missing_values(codes) = codes
@@ -179,7 +188,9 @@ function _decode_numeric_storage(decode, raw, attribute, no_fill, hdf4)
     offset = hdf4 ? nothing : attribute("add_offset")
     # Sentinels follow the storage reinterpretation only when `_Unsigned` applied
     # it; a native unsigned variable keeps its declared codes as they are.
-    code(c) = eltype(data) === eltype(raw) ? c : _unsigned_code(eltype(data), c)
+    storage_type = eltype(data)
+    reinterpreted = storage_type !== eltype(raw)
+    code(c) = _storage_code(storage_type, reinterpreted ? _unsigned_code(storage_type, c) : c)
     # HDF4 MODIS recipes supply their own calibration and raw validity bounds.
     decode(data, code(fill), map(code, missing_values), scale, offset)
 end
@@ -520,15 +531,29 @@ function _capture_variable_attributes!(nc_vars, dataset, config, metadata)
     end
     _capture_science_attributes!(metadata, dataset, config.grid_vars, attributes)
     for (name, derived) in config.derived
-        attrs = get!(Dict{String,Any}, metadata.variable_attributes, name)
-        units = _derived_units(derived.operation,
-                               [_optional_attribute(dataset, path, "units") for path in derived.inputs])
-        units === nothing || get!(attrs, "units", units)
-        "long_name" in attributes &&
-            get!(attrs, "long_name", _derived_long_name(derived.operation, derived.inputs))
-        isempty(attrs) && delete!(metadata.variable_attributes, name)
+        _capture_derived_attributes!(derived.operation, metadata, dataset, name, derived.inputs, attributes)
     end
     _apply_variable_attributes!(nc_vars, metadata)
+end
+
+function _capture_derived_attributes!(::Identity, metadata, dataset, name, inputs, attributes)
+    _capture_science_attribute!(metadata, dataset, name, only(inputs), attributes)
+end
+
+function _capture_derived_attributes!(op::AbstractDerivedOperation, metadata, dataset, name, inputs, attributes)
+    attrs = get!(Dict{String,Any}, metadata.variable_attributes, name)
+    units = _derived_units(op, [_optional_attribute(dataset, path, "units") for path in inputs])
+    if units !== nothing
+        "units" in attributes && get!(attrs, "units", units)
+        # Standard deviations inherit units even when the mean's attribute selection omits them.
+        metadata.source_units[name] = units
+    end
+    if "long_name" in attributes
+        long_name = _derived_long_name(op, inputs, dataset)
+        long_name === nothing || get!(attrs, "long_name", long_name)
+    end
+    isempty(attrs) && delete!(metadata.variable_attributes, name)
+    nothing
 end
 
 function _optional_attribute(dataset, path, attr)
@@ -543,19 +568,11 @@ end
 # OCO-2 Lite files label dimensionless fields (flags, correction factors) "n/a".
 const _DIMENSIONLESS_UNITS = ("1", "", "-", "none", "unitless", "dimensionless", "n/a")
 
-function _parse_derived_operation(::Val{:product}, name, spec)
-    all(k -> k in ("operation", "inputs"), keys(spec)) ||
-        throw(ArgumentError("derived.$name product accepts only operation and inputs"))
-    paths = get(spec, "inputs", nothing)
-    paths isa AbstractVector && length(paths) >= 2 &&
-        all(path -> path isa AbstractString && !isempty(strip(path)), paths) ||
-        throw(ArgumentError("derived.$name.inputs must contain at least two input variable paths"))
-    DerivedVariable(Product(), String.(paths))
-end
-
 # Default metadata of a derived field; `[metadata.overrides.<name>]` replaces it.
-_derived_long_name(::Product, inputs) = "product of " * join(inputs, " and ")
+_derived_long_name(::AbstractDerivedOperation, inputs, dataset) = nothing
+_derived_long_name(::Product, inputs, dataset) = "product of " * join(inputs, " and ")
 
+_derived_units(::AbstractDerivedOperation, units) = nothing
 function _derived_units(::Product, units)
     any(isnothing, units) && return nothing # unknown when any input lacks units
     dimensional = filter(u -> lowercase(strip(u)) ∉ _DIMENSIONLESS_UNITS, units)
@@ -564,15 +581,20 @@ function _derived_units(::Product, units)
     join((occursin('/', u) ? "(" * strip(u) * ")" : strip(u) for u in dimensional), " ")
 end
 
+function _capture_science_attribute!(metadata, dataset, name, path, attributes)
+    for (key, value) in _source_science_attributes(dataset, path, attributes)
+        attrs = get!(Dict{String,Any}, metadata.variable_attributes, name)
+        get!(attrs, key, value)
+    end
+    # Standard deviations inherit units even when the mean's attribute selection omits them.
+    units = _optional_attribute(dataset, path, "units")
+    units === nothing || (metadata.source_units[name] = units)
+    nothing
+end
+
 function _capture_science_attributes!(metadata, dataset, grid_vars, attributes)
     for (name, path) in grid_vars
-        for (key, value) in _source_science_attributes(dataset, path, attributes)
-            attrs = get!(Dict{String,Any}, metadata.variable_attributes, name)
-            get!(attrs, key, value)
-        end
-        # Standard deviations inherit units even when the mean's attribute selection omits them.
-        units = _optional_attribute(dataset, path, "units")
-        units === nothing || (metadata.source_units[name] = units)
+        _capture_science_attribute!(metadata, dataset, name, path, attributes)
     end
     nothing
 end
@@ -614,6 +636,7 @@ const _SOURCE_VARIABLE_REFERENCE_ATTRIBUTES = (
     _SOURCE_STORAGE_ATTRIBUTES...,
     "coordinates", "grid_mapping", "cell_measures", "bounds", "ancillary_variables", "formula_terms",
     "geometry", "node_coordinates", "climatology", _STATISTIC_ROLE, _STATISTIC_MEAN, _STATISTIC_STD, _STATISTIC_WEIGHT,
+    _DERIVED_VALID_WITH,
 )
 
 """

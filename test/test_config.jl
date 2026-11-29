@@ -200,17 +200,33 @@
         rm(tmpfile)
     end
 
-    @testset "load_config — missing required section" begin
-        toml_content = """
-        [basic]
-        lat = "lat"
-        """
-        tmpfile = tempname() * ".toml"
-        write(tmpfile, toml_content)
+    @testset "load_config — output section requirements" begin
+        mktempdir(mkpath(joinpath(@__DIR__, "..", ".scratch"))) do dir
+            path = joinpath(dir, "cfg.toml")
+            for empty_cfg in (
+                "[basic]\nlat = \"lat\"\n",
+                "[basic]\nlat = \"lat\"\n[grid]\n",
+                "[basic]\nlat = \"lat\"\n[grid]\n[derived]\n",
+            )
+                write(path, empty_cfg)
+                @test_throws ErrorException load_config(path)
+            end
 
-        @test_throws ErrorException load_config(tmpfile)
-
-        rm(tmpfile)
+            write(path, """
+            [basic]
+            lat = "lat"
+            lon = "lon"
+            [derived.sif740]
+            operation = "identity"
+            inputs = ["SIF_740nm"]
+            valid_with = ["SIF_Uncertainty_740nm"]
+            """)
+            cfg = load_config(path)
+            @test isempty(cfg.grid_vars)
+            @test SatelliteGridding._output_variables(cfg) == ["sif740"]
+            @test cfg.derived["sif740"] == SatelliteGridding.DerivedVariable(
+                SatelliteGridding.Identity(), ["SIF_740nm"], ["SIF_Uncertainty_740nm"])
+        end
     end
 
     @testset "filter expression parsing" begin

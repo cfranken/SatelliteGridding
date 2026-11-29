@@ -12,6 +12,7 @@ const _SOURCE_STORAGE_ATTRIBUTES = (
     "_FillValue", "missing_value", "scale_factor", "add_offset", "_Unsigned",
     "valid_range", "valid_min", "valid_max",
 )
+const _DERIVED_VALID_WITH = "satellitegridding_valid_with"
 
 function _validate_metadata_options(settings)
     settings isa AbstractDict || throw(ArgumentError("metadata must be a table"))
@@ -58,6 +59,11 @@ function InputMetadata(config::DataSourceConfig, source=nothing, days=nothing)
     for name in keys(attributes)
         (haskey(config.grid_vars, name) || haskey(config.derived, name)) ||
             throw(ArgumentError("metadata.overrides references unknown output variable '$name'"))
+    end
+    for (name, derived) in config.derived
+        isempty(derived.valid_with) && continue
+        attrs = get!(Dict{String,Any}, attributes, name)
+        attrs[_DERIVED_VALID_WITH] = join(derived.valid_with, "; ")
     end
     InputMetadata(settings, Dict{String,Vector{Any}}(), Dict{String,Vector{Any}}(),
                   Set{String}(), Set{String}(), _input_file_list(source, days), attributes, Dict{String,String}())

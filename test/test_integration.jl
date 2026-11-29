@@ -469,6 +469,8 @@
         end
     end
 end
+struct _FallbackDerivedOp <: SatelliteGridding.AbstractDerivedOperation end
+
 @testset "Explicit lists and derived soundings" begin
     S = SatelliteGridding
     mktempdir() do dir
@@ -484,6 +486,9 @@ end
                                 attrib=["scale_factor" => 0.5f0, "units" => "1",
                                         "missing_value" => NCDatasets.fillvalue(Int16)])
                 factor.var[:] = Int16[4, 2, NCDatasets.fillvalue(Int16), 10]
+                companion = defVar(science, "companion", Float32, ("sounding",);
+                                   attrib=["missing_value" => -999.0f0])
+                companion.var[:] = Float32[1.0f0, -999.0f0, 1.0f0, 1.0f0]
             end
         end
         config_path = joinpath(dir, "config.toml")
@@ -514,15 +519,62 @@ end
         @test S._output_variables(config) == ["signal", "daily", "three_inputs"]
         for bad in (Dict("operation" => "sum", "inputs" => ["a", "b"]),
                     Dict("operation" => "product", "inputs" => ["a"]),
-                    Dict("operation" => "product", "inputs" => ["a", "b"], "unexpected" => 1))
+                    Dict("operation" => "product", "inputs" => ["a", "b"], "unexpected" => 1),
+                    Dict("operation" => "identity", "inputs" => String[]),
+                    Dict("operation" => "identity", "inputs" => ["a", "b"]),
+                    Dict("operation" => "identity", "inputs" => "a"),
+                    Dict("operation" => "identity", "inputs" => [" "]),
+                    Dict("operation" => "identity", "inputs" => ["a"], "unexpected" => 1),
+                    Dict("operation" => "identity", "inputs" => ["a"], "valid_with" => String[]),
+                    Dict("operation" => "identity", "inputs" => ["a"], "valid_with" => [""]),
+                    Dict("operation" => "identity", "inputs" => ["a"], "valid_with" => ["   "]),
+                    Dict("operation" => "identity", "inputs" => ["a"], "valid_with" => "b"),
+                    Dict("operation" => "identity", "inputs" => ["a"], "valid_with" => [1]),
+                    Dict("operation" => "product", "inputs" => ["a", "b"], "valid_with" => String[]),
+                    Dict("operation" => "product", "inputs" => ["a", "b"], "valid_with" => ["c"], "unexpected" => 1))
             @test_throws ArgumentError S._parse_derived(Dict("bad" => bad), config.grid_vars)
         end
+        parsed_valid_with = S._parse_derived(Dict(
+            "id_plain" => Dict("operation" => "identity", "inputs" => ["a"]),
+            "id_masked" => Dict("operation" => "identity", "inputs" => ["a"], "valid_with" => ["b"]),
+            "prod_masked" => Dict("operation" => "product", "inputs" => ["a", "b"], "valid_with" => ["c", "d"]),
+        ), config.grid_vars)
+        @test parsed_valid_with["id_plain"] == S.DerivedVariable(S.Identity(), ["a"], String[])
+        @test parsed_valid_with["id_masked"] == S.DerivedVariable(S.Identity(), ["a"], ["b"])
+        @test parsed_valid_with["prod_masked"] == S.DerivedVariable(S.Product(), ["a", "b"], ["c", "d"])
         @test S._derived_units(S.Product(), ["mW/m2/sr/nm", "1"]) == "mW/m2/sr/nm"
         @test S._derived_units(S.Product(), ["W/m^2/sr/µm", "n/a"]) == "W/m^2/sr/µm"
         @test S._derived_units(S.Product(), ["ppm", "m"]) == "ppm m"
         @test S._derived_units(S.Product(), ["mW/m2/sr/nm", "s"]) == "(mW/m2/sr/nm) s"
         @test S._derived_units(S.Product(), ["1", " "]) == "1"
         @test S._derived_units(S.Product(), ["ppm", nothing]) === nothing
+        @test S._derived_long_name(S.Product(), ["a", "b"], nothing) == "product of a and b"
+        @test !hasmethod(S._derived_long_name, Tuple{S.Product, Vector{String}})
+        @test_throws ArgumentError("derived.x.inputs must contain between 2 and 3 input variable path(s)") S._parse_derived_inputs("x", Dict("inputs" => ["a"]), 2, 3)
+        @test_throws ArgumentError("derived.x.inputs must contain exactly 1 input variable path(s)") S._parse_derived_inputs("x", Dict("inputs" => ["a", "b"]), 1, 1)
+        @test_throws ArgumentError("derived.x.inputs must contain at least 2 input variable path(s)") S._parse_derived_inputs("x", Dict("inputs" => ["a"]), 2, nothing)
+
+        # Fallback metadata methods for a new AbstractDerivedOperation subtype.
+        @test S._derived_long_name(_FallbackDerivedOp(), ["a"], nothing) === nothing
+        @test S._derived_units(_FallbackDerivedOp(), ["ppm"]) === nothing
+
+        # Every concrete AbstractDerivedOperation subtype provides parsing, deriving, and metadata methods.
+        op_types = DataType[
+            getfield(S, sym) for sym in names(S; all=true)
+            if isdefined(S, sym) && getfield(S, sym) isa DataType &&
+               getfield(S, sym) <: S.AbstractDerivedOperation && !isabstracttype(getfield(S, sym))
+        ]
+        @test S.Identity in op_types && S.Product in op_types
+        unknown_parse_method = which(S._parse_derived_operation, Tuple{Val{:__unknown__}, String, Dict{String,Any}})
+        for Op in op_types
+            op_sym = Symbol(lowercase(string(nameof(Op))))
+            @test which(S._parse_derived_operation, Tuple{Val{op_sym}, String, Dict{String,Any}}) !== unknown_parse_method
+            @test hasmethod(S._derive!, Tuple{Vector{Float64}, Op, Vector{String}, Function})
+            @test hasmethod(S._derived_long_name, Tuple{Op, Vector{String}, Any})
+            @test hasmethod(S._derived_units, Tuple{Op, Vector{Union{Nothing,String}}})
+            @test hasmethod(S._capture_derived_attributes!,
+                            Tuple{Op, S.InputMetadata, Any, String, Vector{String}, Vector{String}})
+        end
         mapping = Dict("2021-01-01" => files, "2021-01-03" => [third])
         outside = joinpath(dir, "outside.nc")
         missing_outside = joinpath(dir, "absent.nc")
@@ -605,8 +657,56 @@ end
             @test ds.attrib["min_count"] == 1
             @test ds.attrib["variable_masks"] == "shared"
             @test ds["n"][:] == [4, 0, 2]
+            @test isequal(ds["signal"][:], [5, missing, 5])
             @test isequal(ds["daily"][:], [6, missing, 6])
+        end
+        # Attaching valid_with on a companion missing on sounding 2 drops that sounding
+        # from every center-gridded field, reducing n and changing the means.
+        config.derived["signal_copy"] = S.DerivedVariable(S.Identity(), ["signal"], ["Science/companion"])
+        grid(config, rect, tiled, CenterPointGridding(); input_source=supplied, outfile=nc, verbose=false)
+        Dataset(nc) do ds
+            @test ds.attrib["min_count"] == 1
+            @test ds.attrib["variable_masks"] == "shared"
+            @test ds["n"][:] == [2, 0, 1]
+            @test isequal(ds["signal"][:], [2, missing, 2])
+            @test isequal(ds["daily"][:], [4, missing, 4])
+            @test isequal(ds["signal_copy"][:], [2, missing, 2])
+            @test ds["signal_copy"].attrib["units"] == "ppm"
+            @test ds["signal_copy"].attrib["long_name"] == "First listed"
+            @test ds["signal_copy"].attrib["satellitegridding_valid_with"] == "Science/companion"
+            @test !haskey(ds["daily"].attrib, "satellitegridding_valid_with")
             @test S.JSON.parse(ds.attrib["input_file_list"]) == mapping
+        end
+        delete!(config.derived, "signal_copy")
+
+        # Derived-only config (no [grid] section) works end-to-end for both L2 and center gridding.
+        derived_only_toml = joinpath(dir, "derived_only.toml")
+        write(derived_only_toml, """
+            [basic]
+            lat = "lat"
+            lon = "lon"
+            lat_bnd = "lat_bounds"
+            lon_bnd = "lon_bounds"
+            [filter]
+            qa = ">= 1"
+            [center]
+            min_count = 1
+            [derived.signal_only]
+            operation = "identity"
+            inputs = ["signal"]
+            valid_with = ["Science/companion"]
+            """)
+        derived_only_cfg = load_config(derived_only_toml)
+        @test isempty(derived_only_cfg.grid_vars)
+        grid_l2(derived_only_cfg, rect, tiled; input_source=source, outfile=nc, verbose=false, n_oversample=2)
+        Dataset(nc) do ds
+            @test ds["n"][:] == [4, 0, 2] # soundings 1 and 3 pass (sounding 2 masked by companion, 4 by qa)
+            @test isequal(ds["signal_only"][:], [26, missing, 26])
+        end
+        grid_center(derived_only_cfg, rect, tiled; input_source=source, outfile=nc, verbose=false)
+        Dataset(nc) do ds
+            @test ds["n"][:] == [4, 0, 2]
+            @test isequal(ds["signal_only"][:], [26, missing, 26])
         end
 
         cube = CubedSphereGridSpec(Nc=4, T=Float64)

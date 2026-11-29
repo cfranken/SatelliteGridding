@@ -121,12 +121,24 @@ _spatial_shape(a) = (size(a, 1), size(a, 2))
 _spatial_length(a) = size(a, 1) * size(a, 2)
 
 abstract type AbstractDerivedOperation end
+struct Identity <: AbstractDerivedOperation end
 struct Product <: AbstractDerivedOperation end
 
 struct DerivedVariable
     operation::AbstractDerivedOperation
     inputs::Vector{String}
+    valid_with::Vector{String}
 end
+
+DerivedVariable(operation::AbstractDerivedOperation, inputs::Vector{String}) =
+    DerivedVariable(operation, inputs, String[])
+
+Base.:(==)(a::DerivedVariable, b::DerivedVariable) =
+    a.operation == b.operation && a.inputs == b.inputs && a.valid_with == b.valid_with
+Base.hash(d::DerivedVariable, h::UInt) =
+    hash(d.valid_with, hash(d.inputs, hash(d.operation, hash(:DerivedVariable, h))))
+
+_derived_paths(derived::DerivedVariable) = Iterators.flatten((derived.inputs, derived.valid_with))
 
 """
     DataSourceConfig

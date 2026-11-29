@@ -3,8 +3,9 @@
 
 Load a configuration file (TOML or JSON) and return a `DataSourceConfig`.
 
-The file must contain a `[grid]` section. Pattern-based runs require
-`filePattern` and `folder`, which can be omitted when supplying an input source.
+The file must define at least one output variable in `[grid]` or `[derived]`.
+Pattern-based runs require `filePattern` and `folder`, which can be omitted when
+supplying an input source.
 Footprint-aware L2 gridding usually uses `[basic]` entries for `lat_bnd` and
 `lon_bnd`. Circular footprints can alternatively use center `lat`/`lon` plus a
 `radius` variable or scalar `[circle] radius`. Center-coordinate gridding can use
@@ -43,21 +44,23 @@ function load_config(config_path::String)::DataSourceConfig
         d = TOML.parsefile(config_path)
     end
 
-    # Required sections. Center-coordinate gridding can derive geolocation from
-    # a separate lookup table, so `[basic]` is optional there.
-    haskey(d, "grid") || error("Config missing required 'grid' section: $config_path")
-
     basic = Dict{String,String}()
     if haskey(d, "basic")
         basic = Dict{String,String}(k => string(v) for (k, v) in d["basic"])
     end
 
-    # Preserve key order for grid variables (band order matters for MODIS)
+    # Preserve key order for grid variables (band order matters for MODIS).
     grid_vars = OrderedDict{String,String}()
-    for (k, v) in d["grid"]
-        grid_vars[k] = string(v)
+    if haskey(d, "grid")
+        raw_grid = d["grid"]
+        raw_grid isa AbstractDict || error("Config 'grid' section must be a table: $config_path")
+        for (k, v) in raw_grid
+            grid_vars[k] = string(v)
+        end
     end
     derived = _parse_derived(get(d, "derived", Dict()), grid_vars)
+    (isempty(grid_vars) && isempty(derived)) &&
+        error("Config must define at least one output variable in [grid] or [derived]: $config_path")
 
     # Parse filters
     filters = FilterRule[]
@@ -116,8 +119,57 @@ function _parse_derived(settings, grid_vars)
     derived
 end
 
+const _DERIVED_COMMON_KEYS = ("operation", "inputs", "valid_with")
+const _IDENTITY_INPUT_COUNT = 1
+const _PRODUCT_MIN_INPUTS = 2
+
 _parse_derived_operation(::Val{Op}, name, spec) where {Op} =
     throw(ArgumentError("Unknown derived operation '$Op' for derived.$name"))
+
+function _validate_derived_keys(name, op_name, spec, allowed=_DERIVED_COMMON_KEYS)
+    all(k -> k in allowed, keys(spec)) ||
+        throw(ArgumentError("derived.$name $op_name accepts only $(join(allowed, ", "))"))
+    nothing
+end
+
+_is_nonempty_path_list(paths) =
+    paths isa AbstractVector && !isempty(paths) &&
+    all(path -> path isa AbstractString && !isempty(strip(path)), paths)
+
+function _expected_input_count(min_inputs::Int, max_inputs::Union{Nothing,Int})
+    max_inputs === nothing && return "at least $min_inputs"
+    max_inputs == min_inputs && return "exactly $min_inputs"
+    "between $min_inputs and $max_inputs"
+end
+
+function _parse_derived_inputs(name, spec, min_inputs::Int, max_inputs::Union{Nothing,Int}=nothing)
+    paths = get(spec, "inputs", nothing)
+    valid = _is_nonempty_path_list(paths) && length(paths) >= min_inputs &&
+            (max_inputs === nothing || length(paths) <= max_inputs)
+    valid || throw(ArgumentError(
+        "derived.$name.inputs must contain $(_expected_input_count(min_inputs, max_inputs)) input variable path(s)"))
+    String.(paths)
+end
+
+function _parse_derived_valid_with(name, spec)
+    haskey(spec, "valid_with") || return String[]
+    paths = spec["valid_with"]
+    _is_nonempty_path_list(paths) ||
+        throw(ArgumentError("derived.$name.valid_with must be a non-empty list of variable paths"))
+    String.(paths)
+end
+
+function _parse_derived_operation(::Val{:identity}, name, spec)
+    _validate_derived_keys(name, "identity", spec)
+    DerivedVariable(Identity(), _parse_derived_inputs(name, spec, _IDENTITY_INPUT_COUNT, _IDENTITY_INPUT_COUNT),
+                    _parse_derived_valid_with(name, spec))
+end
+
+function _parse_derived_operation(::Val{:product}, name, spec)
+    _validate_derived_keys(name, "product", spec)
+    DerivedVariable(Product(), _parse_derived_inputs(name, spec, _PRODUCT_MIN_INPUTS),
+                    _parse_derived_valid_with(name, spec))
+end
 
 function _warn_unknown_options(options::Dict{String,Any})
     known = Set([
