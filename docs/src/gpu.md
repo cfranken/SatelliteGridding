@@ -139,17 +139,29 @@ or less.
 ### Rectangular grids
 
 Level-2 input preparation orders quadrilateral corners on the host. The
-rectangular KA index kernels compute each footprint's sample indices and
-mark out-of-grid samples. The index kernels can mark single-cell
-footprints for a direct update. The quadrilateral kernel can also skip
-footprints that are too wide.
+host also selects the quadrilateral factors. Let `span` be the larger floored
+corner-index span and `e` the larger continuous extent in cell units. The
+requirement is `max(span + 1, ceil(3e))`. Multi-cell footprints use
+`n_oversample` as a minimum, with expansion capped at 256 per side.
+Footprints needing a larger expansion are counted and skipped.
+The index kernels mark out-of-grid samples and use a direct unit-weight
+update for single-cell footprints. With a base of 1, boundary-straddling
+footprints now use at least two samples per side. Footprints with a requirement
+above the base can change weights or coverage, including those previously
+dropped by the longitude-span check. Base-factor footprints retain the same
+operations and cells touched only by them or the single-cell fast path retain
+their results at the same accumulation order.
 Circular sampling counts all in-ellipse samples, including those dropped
 at the grid boundary.
 
-Quadrilateral scatter adds one contribution per sub-sample with weight
-`1/n²`. Circular scatter counts hits in each cell and adds one contribution
-per footprint and cell, dividing the hit count by the in-ellipse sample
-count.
+Each retained quadrilateral sample contributes `1/n_fp²`, summing to 1
+when all samples are inside the grid. Expanded groups count hits and scatter
+one contribution per footprint and cell with weight `hits/n_fp²`. For a given
+expanded factor, batches reuse the index buffers and size each batch by the
+number of samples. The default index budget is 128 MiB on GPU and 8 MiB on CPU.
+Circular scatter also counts hits and divides by the in-ellipse sample count.
+See [Algorithm](@ref) for skip provenance and the limits of linear
+latitude and longitude interpolation near the poles.
 
 ### Spherical grids
 
@@ -222,10 +234,11 @@ subdivision formulas, and rounding steps — so that on KA CPU and CUDA the chos
 oversampling factor `n` and the `(footprint, sample, cell)` assignments match
 the sequential path:
 
-- **Fractional indices and automatic `n` (before the kernels)**: Both sequential
+- **Fractional indices and factor selection (before the kernels)**: Both sequential
   and KA paths compute fractional grid indices directly from the input
   coordinates and `GridSpec{T}` bounds in `promote_type(eltype(coords), T)`, and
-  select automatic `n` from those indices before any backend transfer. When both
+  select the automatic base factor from those indices. For quadrilaterals, both
+  paths also select any per-footprint expansion before backend transfer. When both
   the input coordinates and `GridSpec` are `Float32`, `Float32` rounding (such
   as `prevfloat(90f0)` mapping to fractional row `91.0f0` on a `2°` global grid)
   already occurs during this pre-kernel index calculation on both paths.
@@ -239,12 +252,12 @@ the sequential path:
   loop, matching `_circle_footprint_axes` and `accumulate_circular_footprint!`.
   Both paths update a cell once per footprint. A single-cell footprint
   contributes exactly one unit of weight.
-- **Weights and means**. Both quadrilateral paths update once per sub-sample
-  with weight `1/n²`, an exact binary fraction for power-of-two `n`.
-  For other values of `n`, the accumulated weights can round differently
-  when the accumulator precisions differ. Sequential uses Welford's online
-  mean and KA uses reference-shifted sums, so their means can also differ
-  at rounding level.
+- **Weights and means**. Base-factor quadrilateral footprints normally update
+  once per sub-sample with weight `1/n²`. Expanded footprints update once per
+  cell with weight `hits/n_fp²`, as do runs with overlap statistics. The
+  accumulator precision can affect weight rounding. Sequential uses Welford's
+  online mean and KA uses reference-shifted sums, so means can also differ at
+  rounding level.
 - **Metal exception**: Metal does not support `Float64`. Any `Float64`
   coordinate inputs are converted to `Float32` on transfer, and both
   quadrilateral intermediate baseline interpolation and circular radius/sample
@@ -292,7 +305,11 @@ Rectangular GPU memory usage scales with:
 - For replay, two buffers per variable in Float64 standard deviation runs
   and three or four in Float32 runs (mean only or with standard deviation).
   Each buffer takes `n_lon × n_lat × sizeof(A)` bytes. Rectangular
-  `grid_l2` groups circular samples in the existing index arrays.
+  `grid_l2` can group each footprint's sample hits in the existing index arrays.
+
+Expanded quadrilateral footprints are grouped by factor and batched against
+a 128 MiB GPU budget for the two index arrays, with at least one footprint
+per batch. Batches reuse the arrays within each factor group.
 
 For a typical TROPOMI file (~500k soundings, n=10, 6 variables) in Float64:
 - Index arrays: ~400 MB
@@ -320,10 +337,14 @@ for refined means or 7.65 GB with standard deviation.
 
 ### Batch Size
 
-`grid_l2` uploads one whole input file at a time. For manual batching of
-rectangular quadrilateral footprints, `accumulate_batch!` processes one
-batch per call. For fine HEALPix grids, dense accumulators can dominate
-GPU memory even with small input files.
+`grid_l2` processes one input file at a time. For rectangular quadrilateral
+footprints, both `grid_l2` and `accumulate_batch!` process base-factor
+footprints together and apply the index budget to expanded footprints.
+`accumulate_batch!` sorts compatible GPU corner arrays in place, including
+mixed-factor inputs. A batch of base-factor and single-cell footprints can
+use the original device arrays directly.
+For fine HEALPix grids, dense accumulators can dominate GPU memory even
+with small input files.
 
 ## Backend Comparison
 

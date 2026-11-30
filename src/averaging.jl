@@ -7,12 +7,20 @@
 Accumulate a batch of satellite observations into the output grid using footprint-aware
 oversampling and Welford's online averaging algorithm.
 
-For each pixel:
-- **Fast path**: If all 4 corner coordinates fall into the same grid cell, the full
-  observation value is assigned to that cell (weight=1).
-- **Oversample path**: If the footprint spans multiple cells, it is subdivided into
-  `n_oversample × n_oversample` sub-pixels. Each sub-pixel contributes weight `1/n²`
-  to whichever grid cell it falls in.
+If all four corners fall in one cell, the fast path assigns unit weight to that
+cell. For a multi-cell footprint, the required factor is
+`req = max(span + 1, ceil(3e))`, where `span` is the larger floored corner-index
+span and `e` the larger continuous extent in cell units. Use `n_oversample`
+when it meets the requirement, or expand up to `$RECT_WIDE_OVERSAMPLE_MAX` per
+side. The return value counts footprints skipped because they need a larger
+expansion. Even with `n_oversample=1`, a multi-cell footprint needs at least two
+samples per side.
+
+Subdivision is linear in latitude and longitude. Each retained sample contributes
+`1/n_fp²`, summing to 1 when all samples are inside the grid. Expanded footprints
+add one weight of `hits/n_fp²` per occupied cell. Footprints with `req <= n_oversample`
+retain their previous arithmetic, so cells touched only by those footprints
+and the single-cell fast path retain their bits.
 
 Sub-pixels (or single-cell footprints) that fall outside `1..n_lon × 1..n_lat` are
 dropped without renormalizing remaining weights so boundary-cell weights reflect true
@@ -31,7 +39,7 @@ enabling numerically stable computation of mean and variance in a single pass.
 - `values`: Input data, size `(n_pixels, n_vars)`
 - `n_pixels`: Number of observations in this batch
 - `n_vars`: Number of variables being gridded
-- `n_oversample`: Sub-pixel subdivision factor (n)
+- `n_oversample`: Minimum subdivision factor for multi-cell footprints, at least 1
 - Remaining arguments are pre-allocated work buffers
 """
 function accumulate_footprint!(grid_data::AbstractArray{T,3},
@@ -48,39 +56,52 @@ function accumulate_footprint!(grid_data::AbstractArray{T,3},
                                lons0_buf::AbstractVector,
                                lats1_buf::AbstractVector,
                                lons1_buf::AbstractVector, overlap=nothing, masks=SharedMasks()) where {T}
+    n_oversample >= 1 || throw(ArgumentError("n_oversample must be at least 1"))
     _check_mask_layout(masks, grid_data, grid_weights)
-    n_lon, n_lat = _spatial_shape(grid_weights)
 
-    # Compute grid-cell indices for all 4 corners
-    ilon = floor.(Int32, lon_idx)
-    ilat = floor.(Int32, lat_idx)
-    min_lat = minimum(ilat, dims=2)
-    max_lat = maximum(ilat, dims=2)
-    min_lon = minimum(ilon, dims=2)
-    max_lon = maximum(ilon, dims=2)
-    dim_lat = max_lat .- min_lat
-    dim_lon = max_lon .- min_lon
+    factors = _rectangular_factors(lat_idx, lon_idx, n_oversample, n_pixels)
+    capacity = maximum(factors; init=n_oversample)
+    base_buffers = (points_buf, ix_buf, iy_buf, lats0_buf, lons0_buf, lats1_buf, lons1_buf)
+    buffers = if capacity > n_oversample
+        # Reuse one workspace across all expanded footprints in the batch.
+        (similar(points_buf, capacity, capacity, 2), similar(ix_buf, capacity^2), similar(iy_buf, capacity^2),
+         similar(lats0_buf, capacity), similar(lons0_buf, capacity),
+         similar(lats1_buf, capacity), similar(lons1_buf, capacity))
+    else
+        base_buffers
+    end
+    base_cells = _quad_cell_buffer(overlap, n_oversample^2)
+    expanded_cells = capacity > n_oversample ? Vector{Int}(undef, capacity^2) : nothing
+    _foreach_rect_quad_group(factors, n_oversample) do rows, factor
+        expanded = factor > n_oversample
+        _accumulate_rect_quad_group!(grid_data, grid_std, grid_weights, compute_std, lat_idx, lon_idx,
+                                      values, n_vars, factors, rows, factor, expanded ? buffers : base_buffers,
+                                      expanded ? expanded_cells : base_cells, overlap, masks)
+    end
+end
 
-    fac = T(1 / n_oversample^2)
-    cells = _quad_cell_buffer(overlap, n_oversample^2)
+function _accumulate_rect_quad_group!(data, m2, weights::AbstractArray{T}, compute_std, lat, lon,
+                                      values, n_vars, factors, rows, n, buffers, cells, overlap, masks) where {T}
+    n_lon, n_lat = _spatial_shape(weights)
+    points_buf, ix_buf, iy_buf, lats0_buf, lons0_buf, lats1_buf, lons1_buf = buffers
+    nsq = n^2
+    fac = T(1 / nsq)
+    points = @view points_buf[1:n, 1:n, :]
+    ix, iy = @view(ix_buf[1:nsq]), @view(iy_buf[1:nsq])
 
-    @inbounds for i in 1:n_pixels
-        if (dim_lat[i] == 0) & (dim_lon[i] == 0)
+    @inbounds for i in rows
+        if factors[i] == 1
             # Fast path: all corners in one cell
-            col = ilon[i, 1]
-            row = ilat[i, 1]
+            col = floor(Int32, lon[i, 1])
+            row = floor(Int32, lat[i, 1])
             if 1 <= col <= n_lon && 1 <= row <= n_lat
-                _welford_footprint!(grid_data, grid_std, grid_weights, compute_std,
-                                    col, row, values, i, n_vars, T(1), overlap, masks)
+                _welford_footprint!(data, m2, weights, compute_std, col, row, values, i, n_vars, T(1), overlap, masks)
             end
-        elseif dim_lon[i] < n_oversample
-            # Oversample path: footprint spans multiple cells
-            compute_subpixels!(points_buf, @view(lat_idx[i, :]), @view(lon_idx[i, :]), n_oversample,
+        else
+            compute_subpixels!(points, @view(lat[i, :]), @view(lon[i, :]), n,
                                lats0_buf, lons0_buf, lats1_buf, lons1_buf)
-            floor_indices!(ix_buf, iy_buf, points_buf)
-
-            _update_quad_samples!(grid_data, grid_std, grid_weights, compute_std,
-                                  ix_buf, iy_buf, values, i, n_vars, fac, cells, overlap, masks)
+            floor_indices!(ix, iy, points)
+            _update_quad_samples!(data, m2, weights, compute_std, ix, iy, values, i, n_vars, fac, cells, overlap, masks)
         end
     end
     nothing
@@ -405,26 +426,35 @@ end
 
 """
     accumulate_batch!(backend, grid_sum, grid_weights,
-                      lat_corners, lon_corners, values, n, n_vars)
+                      lat_corners, lon_corners, values, n, n_vars; index_bytes)
 
 Accumulate quadrilateral observations into the grid using the KA kernel pipeline.
 This function works on KA CPU, CUDA, Metal, and other compatible backends.
 
-The pipeline:
+The same extent-based rule as in [`accumulate_footprint!`](@ref) applies.
+Single-cell footprints use a unit-weight fast path. For multi-cell footprints,
+`n` is a minimum. Use the required factor `max(span + 1, ceil(3e))` when
+expansion is needed and the factor is at most `$RECT_WIDE_OVERSAMPLE_MAX`.
+Larger expansions are skipped and counted in the return value.
+
 1. Sort corners into CCW order in the input coordinate type (or `Float32` on Metal)
-2. Compute `n×n` subpixel grid indices per footprint, mirroring
+2. Compute `n_fp × n_fp` subpixel grid indices per multi-cell footprint, mirroring
    [`accumulate_footprint!`](@ref) (`compute_subpixels!` / `floor_indices!`,
    rounding sub-sample positions to the accumulator type `T` before `floor` on
    backends with `Float64` support, and executing in `Float32` on Metal)
 3. Scatter-accumulate weighted sums into grid cells (using atomics on GPU)
 
-Sub-pixels outside `1..n_lon × 1..n_lat` are dropped without renormalizing
-remaining weights (`1/n²`) so boundary-cell weights reflect true fractional
-footprint overlap and regional boundary means remain domain-invariant. On global
-rectangular grids, samples beyond `±180°` longitude or beyond the poles are
-dropped rather than wrapped.
+Each retained sample contributes `1/n_fp²`, summing to 1 when all samples are
+inside the grid. Expanded footprints count hits first and scatter one weight
+of `hits/n_fp²` per occupied cell. Samples outside `1..n_lon × 1..n_lat` are dropped. On global
+rectangular grids this also drops samples beyond `±180°` longitude or the poles.
 
 After processing all files, call [`finalize_mean!`](@ref) to convert sums to means.
+Expanded footprints are grouped by factor and batched against `index_bytes`
+(8 MiB on CPU and 128 MiB on GPU by default, with at least one footprint per
+batch). Batches at the same factor reuse the index buffers. Corner arrays
+on the requested backend and in a supported type are sorted in place before
+grouping, including mixed-factor batches.
 
 This low-level helper accumulates weighted sums in `grid_sum`. Rectangular and spherical
 [`grid_l2`](@ref) use a shared reference-shifted accumulator. They replay
@@ -437,8 +467,9 @@ requested.
 - `grid_weights`: `(n_lon, n_lat)` — weight accumulator
 - `lat_corners`, `lon_corners`: `(n_fp, 4)` — fractional grid indices of corners
 - `values`: `(n_fp, n_vars)` — observation values
-- `n`: oversampling factor
+- `n`: Minimum oversampling factor for multi-cell footprints, at least 1
 - `n_vars`: number of variables being gridded
+- `index_bytes`: Index storage budget per expanded batch
 """
 function accumulate_batch!(backend,
                            grid_sum::AbstractArray{T,3},
@@ -446,9 +477,62 @@ function accumulate_batch!(backend,
                            lat_corners::AbstractMatrix,
                            lon_corners::AbstractMatrix,
                            values::AbstractMatrix,
-                           n::Int, n_vars::Int) where {T}
-    _accumulate_rectangular_batch!(backend, grid_sum, grid_weights, nothing,
-        lat_corners, lon_corners, values, n, n_vars, true)
+                           n::Int, n_vars::Int; index_bytes::Int=_rect_index_bytes(backend)) where {T}
+    n >= 1 || throw(ArgumentError("n must be at least 1"))
+    isempty(lat_corners) && return 0
+    lat = _rect_host_input(backend, lat_corners)
+    lon = _rect_host_input(backend, lon_corners)
+    factors = _rectangular_factors(lat, lon, n)
+    if _all_rect_quad_base(factors, n)
+        _accumulate_rectangular_batch!(backend, grid_sum, grid_weights, nothing,
+            lat_corners, lon_corners, values, n, n_vars, true)
+        return 0
+    end
+
+    lat_device = _rect_backend_input(backend, lat_corners)
+    lon_device = _rect_backend_input(backend, lon_corners)
+    sort_corners_ccw_ka!(backend, lat_device, lon_device)
+    lat = _rect_host_input(backend, lat_device)
+    lon = _rect_host_input(backend, lon_device)
+    val = _rect_host_input(backend, values)
+    _foreach_rect_quad_batch(backend, lat, lon, val, n, factors; index_bytes) do lat_batch, lon_batch, value_batch, factor, indices
+        _accumulate_rectangular_batch!(backend, grid_sum, grid_weights, nothing,
+            lat_batch, lon_batch, value_batch, factor, n_vars, false; indices)
+    end
+end
+
+_rect_host_input(::CPU, a) = a
+_rect_host_input(backend, a) = convert(Array, a)
+
+# Bound the number of sample slots in the two Int32 tables.
+_rect_index_bytes(::CPU) = 8 * 1024^2
+_rect_index_bytes(backend) = 128 * 1024^2
+
+function _foreach_rect_quad_batch(f, backend, lat, lon, values, n, factors=_rectangular_factors(lat, lon, n);
+                                  index_bytes=_rect_index_bytes(backend))
+    _foreach_rect_quad_group(factors, n) do rows, factor
+        _grid_rect_quad_rows(f, backend, lat, lon, values, rows, factor, n, index_bytes)
+    end
+end
+
+_grid_rect_quad_rows(f, backend, lat, lon, values, ::Base.OneTo, factor, n, index_bytes) =
+    f(lat, lon, values, factor, nothing)
+
+function _grid_rect_quad_rows(f, backend, lat, lon, values, rows, factor, n, index_bytes)
+    if factor == n
+        f(lat[rows, :], lon[rows, :], values[rows, :], factor, nothing)
+        return nothing
+    end
+
+    nsq = factor^2
+    batch_size = min(length(rows), max(1, index_bytes ÷ (2 * sizeof(Int32) * nsq)))
+    indices = _allocate_rect_indices(backend, batch_size, nsq)
+    for start in 1:batch_size:length(rows)
+        batch = view(rows, start:min(start + batch_size - 1, length(rows)))
+        # Each scatter completes before the next batch overwrites the tables.
+        f(lat[batch, :], lon[batch, :], values[batch, :], factor, indices)
+    end
+    nothing
 end
 
 """
@@ -490,20 +574,33 @@ _rect_backend_centers(backend, ::Nothing) = nothing
 _rect_backend_centers(backend, centers) = map(a -> _rect_backend_input(backend, a), centers)
 
 function _accumulate_rectangular_batch!(backend, grid_sum, grid_weights, centers,
-                                        lat_corners, lon_corners, values, n, n_vars, sort_corners)
+                                        lat_corners, lon_corners, values, n, n_vars, sort_corners;
+                                        indices=nothing)
     n_fp = size(lat_corners, 1)
     n_fp == 0 && return nothing
 
     val = _rect_backend_input(backend, values)
     geometry = _rect_batch_geometry(backend, size(grid_weights), eltype(grid_weights),
-                                    centers, lat_corners, lon_corners, n, sort_corners)
+                                    centers, lat_corners, lon_corners, n, sort_corners, indices)
     (; ix, iy, counts, skip) = geometry
-    _scatter_batch!(backend, grid_sum, grid_weights, ix, iy, counts, skip, val, n, n_vars)
+    if indices === nothing
+        _scatter_batch!(backend, grid_sum, grid_weights, ix, iy, counts, skip, val, n, n_vars)
+    else
+        _scatter_rectangular!(backend, grid_sum, grid_weights, Val(:sum), ix, iy, n^2,
+                              skip, val, nothing, n^2, n_vars)
+    end
     nothing
 end
 
+function _allocate_rect_indices(backend, n_fp, nsq)
+    ix = KernelAbstractions.allocate(backend, Int32, (n_fp, nsq))
+    iy = KernelAbstractions.allocate(backend, Int32, (n_fp, nsq))
+    skip = KernelAbstractions.allocate(backend, Int32, (n_fp,))
+    (; ix, iy, skip)
+end
+
 function _rect_batch_geometry(backend, shape, ::Type{P}, centers,
-                              lat_corners, lon_corners, n, sort_corners) where {P}
+                              lat_corners, lon_corners, n, sort_corners, indices) where {P}
     centers = _rect_backend_centers(backend, centers)
     lat_c = _rect_backend_input(backend, lat_corners)
     lon_c = _rect_backend_input(backend, lon_corners)
@@ -511,9 +608,9 @@ function _rect_batch_geometry(backend, shape, ::Type{P}, centers,
 
     # Circles count all inside samples, including those outside the output grid.
     n_fp = size(lat_corners, 1)
-    ix = KernelAbstractions.allocate(backend, Int32, (n_fp, n * n))
-    iy = KernelAbstractions.allocate(backend, Int32, (n_fp, n * n))
-    skip = KernelAbstractions.allocate(backend, Int32, (n_fp,))
+    indices === nothing && (indices = _allocate_rect_indices(backend, n_fp, n^2))
+    (; ix, iy, skip) = indices
+    length(skip) == n_fp || (skip = view(skip, 1:n_fp))
     counts = _rect_batch_indices!(backend, shape, P, ix, iy, skip, centers, lat_c, lon_c, n)
     (; ix, iy, counts, skip)
 end
@@ -521,7 +618,7 @@ end
 function _rect_batch_indices!(backend, shape, ::Type{P}, ix, iy, skip, ::Nothing, lat, lon, n) where {P}
     n_lon, n_lat = shape
     _compute_footprint_indices_ka!(backend, ix, iy, skip, lat, lon, n,
-        n_lon, n_lat, _ka_supported_float(backend, P))
+        n_lon, n_lat, _ka_supported_float(backend, P), Val(true))
     nothing
 end
 

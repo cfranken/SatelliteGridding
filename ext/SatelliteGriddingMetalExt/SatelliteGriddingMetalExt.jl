@@ -15,5 +15,7 @@ metal_backend() = MetalBackend()
 SatelliteGridding._default_ka_precision(::MetalBackend) = Float32
 SatelliteGridding._validate_ka_precision(::MetalBackend, F, A) =
     SatelliteGridding._validate_metal_precision(F, A)
+SatelliteGridding._rect_can_reuse_input(::MetalBackend, input::MtlArray) =
+    Metal.device(input) == Metal.device()
 
 end # module

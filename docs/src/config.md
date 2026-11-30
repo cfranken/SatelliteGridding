@@ -43,9 +43,9 @@ has its own mask and requires finite inputs, finite `valid_with` companion
 variables (when configured), and a finite result. For example,
 a sounding with valid `sif757` and missing `sif740` contributes to `sif757`
 only. With independent masks, rectangular automatic oversampling selects one
-sample count per file from the geometry- and filter-valid soundings before
+base factor per file from the geometry- and filter-valid soundings before
 science screening. A field's coverage and moments are independent of the other
-requested science fields. With shared masks, the sample count uses the
+requested science fields. With shared masks, the base factor uses the
 soundings retained after science screening.
 
 Independent output uses `n_<var>` for fractional weights and, when requested,

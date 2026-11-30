@@ -141,7 +141,7 @@ function parse_l2_args(args=ARGS)
             arg_type = Int64
             default = 0
         "--nOversample"
-            help = "Sub-pixel factor for footprint oversampling (0 or omitted: automatic; 1–$N_OVERRIDE_MAX: fixed)"
+            help = "Sub-pixel factor. Use 0 for automatic or 1–$N_OVERRIDE_MAX to set a base. Multi-cell rectangular quads use it as a minimum and expand by span and extent up to $RECT_WIDE_OVERSAMPLE_MAX per side. Larger required expansions are counted and skipped."
             arg_type = Int64
         "--footprint"
             help = "Footprint geometry: quad for corner quadrilaterals, circle for circular footprints"

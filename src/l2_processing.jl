@@ -146,12 +146,16 @@ _l2_value_type(acc, masks) = Float64
 function accumulate_file!(acc, ctx, filepath, progress, pass)
     (; config, spec, run) = ctx
     replay = pass isa Tuple
-    _with_l2_observations(filepath, config, spec, run.method, ctx.nc_vars,
-                          !replay && ctx.fill_attrib[], progress;
-                          metadata=replay ? nothing : ctx.metadata,
-                          value_type=_l2_value_type(acc, run.masks), variable_masks=run.masks) do observations
+    skipped = _with_l2_observations(filepath, config, spec, run.method, ctx.nc_vars,
+                                    !replay && ctx.fill_attrib[], progress;
+                                    metadata=replay ? nothing : ctx.metadata,
+                                    value_type=_l2_value_type(acc, run.masks), variable_masks=run.masks) do observations
         _accumulate!(acc, spec, observations, run.method, pass)
     end
+    if !replay && skipped > 0
+        ctx.metadata.rectangular_oversample_skipped += skipped
+    end
+    nothing
 end
 
 _accumulate!(acc, spec, obs, method, ::Nothing) = _accumulate!(acc, spec, obs, method)
@@ -178,11 +182,13 @@ function _accumulate_rectangular!(acc::WelfordAccumulator, ::Type, ilat, ilon,
     n_pixels, n_vars = size(values)
     accumulate_circular_footprint!(acc.data, acc.m2, acc.weights, acc.m2 !== nothing,
                                    centers..., ilat, ilon, values, n_pixels, n_vars, n, acc.overlap, acc.masks)
+    return 0
 end
 
 function _accumulate!(acc::WelfordAccumulator, spec::AbstractSphericalGridSpec, obs, method::SubpixelGridding)
     _accumulate_l2_spherical!(acc.data, acc.m2, acc.weights, acc.m2 !== nothing,
                               spec, obs, method.n_oversample, acc.overlap, acc.masks)
+    return 0
 end
 
 function _accumulate_l2_spherical!(data, m2, weights, compute_std,
@@ -213,21 +219,45 @@ _rect_sample_counts(::Nothing, nsq, ::NamedTuple) = nsq
 
 function _accumulate_ka_pass!(acc::RectKAAccumulator, spec::RectangularGridSpec{T}, obs, method,
                               data, pass) where {T}
-    (; backend, weights, reference, overlap, masks) = acc.moments
     ilat, ilon, centers = _rectangular_indices(obs, spec, method)
     n = _l2_oversampling(ilat, ilon, get(obs, :n_oversample, method.n_oversample))
+    _accumulate_l2_rect_ka!(acc.moments, data, pass, T, centers, ilat, ilon, obs.values, n)
+end
+
+function _accumulate_l2_rect_ka!(moments, data, pass, ::Type{T}, ::Nothing,
+                                 ilat, ilon, values, n) where {T}
+    # Reference selection uses the whole prepared file before grouping by factor.
+    host_values = _ka_host_values!(moments.reference, values)
+    _initialize_ka_reference!(moments.reference, host_values)
+    _foreach_rect_quad_batch(moments.backend, ilat, ilon, host_values, n) do lat_batch, lon_batch, value_batch, factor, indices
+        _scatter_rect_ka_batch!(moments, data, pass, T, nothing, lat_batch, lon_batch,
+                                _backend_input(moments.backend, value_batch), factor, indices)
+    end
+end
+
+function _accumulate_l2_rect_ka!(moments, data, pass, ::Type{T}, centers::Tuple,
+                                 ilat, ilon, values, n) where {T}
+    device_values = _ka_batch_values!(moments.backend, moments.reference, values)
+    _scatter_rect_ka_batch!(moments, data, pass, T, centers, ilat, ilon, device_values, n, nothing)
+    return 0
+end
+
+function _scatter_rect_ka_batch!(moments, data, pass, ::Type{T}, centers,
+                                 ilat, ilon, values, n, indices) where {T}
+    (; backend, weights, reference, overlap, masks) = moments
     # The points must round in grid precision to mirror sequential geometry.
     # Preserve the corner order established in degrees by input preparation.
     (; ix, iy, counts, skip) = _rect_batch_geometry(backend, _spatial_shape(weights), T, centers,
-                                                    ilat, ilon, n, false)
-    values = _ka_batch_values!(backend, reference, obs.values)
+                                                    ilat, ilon, n, false, indices)
+    denominator = indices === nothing ? _rect_sample_counts(counts, n^2, overlap) : n^2
     _scatter_rectangular!(backend, data, weights, (masks=masks, payload=_ka_scatter_pass(pass, overlap)),
-                          ix, iy, _rect_sample_counts(counts, n^2, overlap), skip,
+                          ix, iy, denominator, skip,
                           values, reference.device, n^2, size(values, 2))
 end
 
 function _accumulate_ka_pass!(acc::SphericalKAAccumulator, spec, obs, method, data, pass)
     _accumulate_spherical_pass!(acc, spec, obs, method.n_oversample, data, pass)
+    return 0
 end
 
 function _accumulate_spherical_pass!(acc, spec, obs, n_override, data, pass)

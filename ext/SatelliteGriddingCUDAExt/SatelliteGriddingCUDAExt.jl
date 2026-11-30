@@ -22,4 +22,7 @@ grid_l2(config, grid_spec, time_spec; backend=cuda_backend())
 """
 cuda_backend() = CUDABackend()
 
+SatelliteGridding._rect_can_reuse_input(::CUDABackend, input::CuArray) =
+    CUDA.context(input) == CUDA.context()
+
 end # module

@@ -42,7 +42,7 @@ julia --project=. bin/grid.jl l2 [options]
 | `--oversample_temporal` | Float32 | 1.0 | Temporal oversampling factor |
 | `--sample_step` | Int | 0 | Rolling mean: snapshot spacing in days (>0 enables rolling mode) |
 | `--window_days` | Int | 0 | Rolling mean: averaging half-width N in days (window = center ± N) |
-| `--nOversample` | Int | Automatic | Use `0` or omit for automatic sampling. Use 1 to 1024 for a fixed sub-pixel factor. |
+| `--nOversample` | Int | Automatic | Use `0` or omit for automatic sampling. Use 1 to 1024 to set the factor. Multi-cell rectangular quadrilaterals use it as a minimum. |
 | `--variable-masks` | String | config or `shared` | Use `independent` for per-variable science masks and fractional weights |
 | `--footprint` | String | `quad` | Footprint geometry: `quad` or `circle` |
 | `--compSTD` | Flag | false | Compute standard deviation |
@@ -54,6 +54,18 @@ julia --project=. bin/grid.jl l2 [options]
 | `--zarrMeta` | String | disabled | Dashboard metadata directory for shared-mask rectangular Zarr stores |
 | `--noProgress` | Flag | false | Don't draw progress bars. By default they're drawn only when stderr is a terminal |
 | `--quiet` | Flag | false | Suppress progress bars and run status messages |
+
+For rectangular quad footprints, the required factor is
+`max(span + 1, ceil(3e))`, where `span` is the larger floored corner-index
+span and `e` the larger continuous extent in cell units. When the requirement
+exceeds the base, the run expands up to 256 per side or records a skip.
+Single-cell footprints take the unit-weight fast path. With `--nOversample 1`,
+boundary-straddling footprints still use at least two samples per side.
+Coverage or weights can change for large latitude spans and anywhere the
+required factor exceeds the base. NetCDF reports all rectangular quad skip
+counts including zero, and Zarr keeps each run's count in per-variable
+provenance. See [Algorithm](@ref) for weight normalization, independent-mask
+counts, and polar geometry.
 
 #### Examples
 

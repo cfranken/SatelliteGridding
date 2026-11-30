@@ -212,5 +212,18 @@ _rect_backend_input(::CPU, host) = host
 
 function _rect_backend_input(backend, host)
     T = _ka_supported_float(backend, eltype(host))
-    _backend_input(backend, eltype(host) === T ? host : T.(host))
+    input = eltype(host) === T ? host : T.(host)
+    _rect_can_reuse_input(backend, input) ? input : _backend_input(backend, input)
+end
+
+function _rect_can_reuse_input(backend, input)
+    storage = parent(input)
+    storage === input || return _rect_can_reuse_input(backend, storage)
+    try
+        KernelAbstractions.get_backend(input) isa typeof(backend)
+    catch err
+        # A host AbstractArray need not implement KA's device interface.
+        err isa ArgumentError || rethrow()
+        false
+    end
 end

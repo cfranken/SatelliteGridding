@@ -65,12 +65,15 @@ end
     # Cube hashes cover unit-vector subdivision. The fixture includes a
     # QA-rejected file, empty days, overlapping footprints, and
     # polar and seam geometry. Hash the on-disk values without CF decoding.
+    # The three rectangular quad goldens include two ~17° quads that now use
+    # factors 52 and 51. Main's longitude-span check dropped both at base
+    # factor 7. The other accepted quads satisfy req ≤ 7.
     cases = (
-        ("rect", Float32, "quad", false, true, "float32") => "6a1ff8b417621839f23276c05541ff190839722c6feab688ec7c2b8fbf88cf04",
+        ("rect", Float32, "quad", false, true, "float32") => "b7f226fac61a9abbf200bf790e42599bfbb5424b19b521896a61155e284f769f",
         ("rect", Float64, "circle", true, true, "float64") => "73dead95fa3afa2bbccc6f372d0760e02a720d984f758209a91ae341f4588daf",
         ("rect", Float64, "radius", false, false, "float32") => "2c95678b9e52c862e0d6c2752d45db5efa0f81ab40ace4e6f94d22a9df320322",
-        ("rect-ka", Float64, "quad", false, false, "float32") => "713a9680afd94f678d0baee28e4e939367fdd77104940184631c7f12d99f1897",
-        ("rect-ka", Float32, "quad", true, false, "float64") => "b58c90024ec7e28fa3b95a485f13147aa6c58faba6da794b80e4089fbbdf671e",
+        ("rect-ka", Float64, "quad", false, false, "float32") => "79d12f8b2561af81843dca204f4ac037daa0150df158999d08e68d3ade53c083",
+        ("rect-ka", Float32, "quad", true, false, "float64") => "22b50b18d1bcf54f6b2e794573773fa805a5e5e1117510df936c908818f3e26a",
         ("rect-ka", Float32, "circle", true, false, "float64") => "4775603ab1432585b0c466ca92abe2b7e165d30bc7f48371239b5e219b23550c",
         ("rect-ka", Float64, "radius", false, false, "float64") => "9a821100987a1f6e46fbab091a2939da5b89033a23b6730d20f88899fd0d382d",
         ("cube", Float32, "quad", false, true, "float32") => "9cc05dfffc56f5dd181b3897d71497ebf07985f75d8f5f4ce1108e8e2c2a7374",
@@ -122,6 +125,10 @@ end
                         footprint_method=method, outfile=path, backend, accumulator_precision, compute_std=std,
                         progress=false, verbose=false)
                 @test_bitwise _l2_payload_hash(path) == expected
+                Dataset(path) do ds
+                    @test haskey(ds.attrib, "rectangular_oversample_skipped") ==
+                        (startswith(label, "rect") && footprint == "quad")
+                end
             end
         end
 

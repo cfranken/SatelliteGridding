@@ -174,10 +174,10 @@ function _with_l2_observations(f, filepath, config, spec::AbstractGridSpec{T}, m
     Dataset(filepath) do fin
         _capture_input_metadata!(metadata, fin)
         observations = _prepare_l2_observations(fin, config, spec, method, progress, filepath; value_type, variable_masks)
-        observations === nothing || f(observations)
+        result = observations === nothing ? 0 : f(observations)
         fill_attrib && _capture_variable_attributes!(nc_vars, fin, config, metadata)
+        result
     end
-    nothing
 end
 
 _l2_file_in_bounds(::AbstractSphericalGridSpec, lat, lon) = true

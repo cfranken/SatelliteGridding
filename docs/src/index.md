@@ -102,11 +102,20 @@ close(ds)
 
 | Keyword | Default | Description |
 |:--------|:--------|:------------|
-| `n_oversample` | `nothing` (auto) | Sub-pixel factor. `nothing` = auto-compute from footprint/grid ratio |
+| `n_oversample` | `nothing` (auto) | Sub-pixel factor. Multi-cell rectangular quadrilaterals use it as a minimum. |
 | `compute_std` | `false` | Compute per-cell standard deviation |
 | `outfile` | `"gridded_output.nc"` | Output NetCDF file path |
 | `backend` | `nothing` (sequential) | `CPU()`, `CUDABackend()`, `MetalBackend()`, or another compatible KernelAbstractions backend |
 | `accumulator_precision` | Backend default | KA weights and daily moments. Float64 on KA CPU and CUDA, Float32 on Metal. |
+
+Multi-cell rectangular quads require `max(span + 1, ceil(3e))` samples per side,
+where `span` is the larger floored corner-index span and `e` the larger
+continuous extent in cell units. The base factor applies when it meets the
+requirement. Expansion is capped at 256 per side and skips are counted.
+Single-cell footprints use the unit-weight fast path. For sampled footprints,
+each retained sample contributes `1/n_fp²`, summing to 1 when all samples are
+inside the grid. See [Algorithm](@ref) for output changes and recommended polar
+grids.
 
 ## Quick Start — Command Line
 

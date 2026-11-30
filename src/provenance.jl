@@ -13,6 +13,7 @@ const _SOURCE_STORAGE_ATTRIBUTES = (
     "valid_range", "valid_min", "valid_max",
 )
 const _DERIVED_VALID_WITH = "satellitegridding_valid_with"
+const _RECT_WIDE_SKIPPED_ATTR = "rectangular_oversample_skipped"
 
 function _validate_metadata_options(settings)
     settings isa AbstractDict || throw(ArgumentError("metadata must be a table"))
@@ -49,9 +50,10 @@ mutable struct InputMetadata
     input_file_list::Union{Nothing,String}
     variable_attributes::Dict{String,Dict{String,Any}}
     source_units::Dict{String,String}
+    rectangular_oversample_skipped::Union{Nothing,Int}
 end
 
-function InputMetadata(config::DataSourceConfig, source=nothing, days=nothing)
+function InputMetadata(config::DataSourceConfig, source=nothing, days=nothing; rectangular_quad=false)
     settings = Dict{String,Any}(get(config.options, "metadata", Dict()))
     _validate_metadata_options(settings)
     attributes = Dict{String,Dict{String,Any}}(
@@ -66,7 +68,8 @@ function InputMetadata(config::DataSourceConfig, source=nothing, days=nothing)
         attrs[_DERIVED_VALID_WITH] = join(derived.valid_with, "; ")
     end
     InputMetadata(settings, Dict{String,Vector{Any}}(), Dict{String,Vector{Any}}(),
-                  Set{String}(), Set{String}(), _input_file_list(source, days), attributes, Dict{String,String}())
+                  Set{String}(), Set{String}(), _input_file_list(source, days), attributes, Dict{String,String}(),
+                  rectangular_quad ? 0 : nothing)
 end
 
 _input_file_list(source, days) = nothing
@@ -151,6 +154,10 @@ _capture_input_metadata!(::Nothing, ds) = nothing
 function _write_input_metadata!(ds, metadata::InputMetadata)
     for (key, value) in _input_metadata_attributes(metadata)
         ds.attrib[key] = value
+    end
+    skipped = metadata.rectangular_oversample_skipped
+    if skipped !== nothing
+        ds.attrib[_RECT_WIDE_SKIPPED_ATTR] = skipped
     end
     nothing
 end

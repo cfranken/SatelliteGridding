@@ -147,11 +147,14 @@ end
     nothing
 end
 
+@inline _ka_hit_weight(::Type{A}, hits, denominator) where {A} = A(hits) / A(denominator)
+@inline _ka_hit_weight(::Type{Float16}, hits, denominator::Float32) = Float16(Float32(hits) / denominator)
+
 @inline function _scatter_ka_counts!(sums, weights, pass, values, reference, footprint,
                                      ids, counts, occupied, denominator, n_vars, atomic)
     A = eltype(weights)
     @inbounds for k in 1:occupied
-        w = A(counts[k]) / A(denominator)
+        w = _ka_hit_weight(A, counts[k], denominator)
         _scatter_ka_cell!(sums, weights, pass, values, reference,
                           footprint, ids[k], w, n_vars, atomic)
     end
@@ -197,11 +200,16 @@ _ka_reference_ready(::IndependentMasks, n_vars) = falses(n_vars)
 function _ka_batch_values!(backend, reference::_KAReference, values)
     host_values = _ka_host_values!(reference, values)
     device_values = _backend_input(backend, host_values)
+    _initialize_ka_reference!(reference, host_values)
+    device_values
+end
+
+function _initialize_ka_reference!(reference::_KAReference, host_values)
     if _set_ka_reference!(reference, host_values, reference.ready)
         reference.device === reference.host || copyto!(reference.device, reference.host)
         reference.initialized = true
     end
-    device_values
+    nothing
 end
 
 function _set_ka_reference!(reference, values, ::Nothing)

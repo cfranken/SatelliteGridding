@@ -79,7 +79,7 @@ close(ds)
 
 | Keyword | Default | Description |
 |:--------|:--------|:------------|
-| `n_oversample` | `nothing` (auto) | Sub-pixel factor per footprint side. `nothing` = auto-compute from footprint/grid ratio |
+| `n_oversample` | `nothing` (auto) | Sub-pixel factor per footprint side. Multi-cell rectangular quadrilaterals use it as a minimum. |
 | `footprint_method` | `SubpixelGridding(...)` | Geometry method for direct `grid_l2` calls. Use `CircularFootprintGridding(...)` for circular footprints |
 | `variable_masks` | config or `SharedMasks()` | Use `IndependentMasks()` for per-variable science masks and weights |
 | `compute_std` | `false` | Also compute per-cell standard deviation |
@@ -205,7 +205,7 @@ Run `julia --project=. bin/grid.jl l2 --help` for all options.
 | `--dDays` | 8 | Time step in days (or months with `--monthly`) |
 | `--monthly` | false | Use months instead of days |
 | `--variable-masks` | config or `shared` | Use `independent` for per-variable science masks and weights |
-| `--nOversample` | Automatic | Use `0` or omit for automatic sampling. Use 1 to 1024 for a fixed sub-pixel factor. |
+| `--nOversample` | Automatic | Use `0` or omit for automatic sampling. Use 1 to 1024 to set the factor. Multi-cell rectangular quadrilaterals use it as a minimum. |
 | `--footprint` | `quad` | Footprint geometry: `quad` or `circle` |
 | `--compSTD` | false | Compute standard deviation |
 | `--backend` | `sequential` | `sequential`, `cpu`, `cuda`, or `metal` |
@@ -500,21 +500,59 @@ On rectangular grids, oversampling uses the four corner latitude/longitude pairs
 of each quadrilateral footprint.
 
 1. Corners are sorted into counter-clockwise (CCW) order
-2. Two opposite edges are subdivided into n equally-spaced points
-3. Corresponding points on opposite edges are connected and subdivided into n points
-4. Result: n×n sub-pixel positions filling the footprint interior
-5. Each sub-pixel is mapped to a grid cell via `floor()` and contributes weight `1/n²`
+2. Two opposite edges are subdivided into `n_fp` equally spaced points
+3. Corresponding points are connected and each line is subdivided into `n_fp` points
+4. Samples are mapped to cells via `floor()`. Each retained sample contributes
+   `1/n_fp²`, summing to 1 when all samples are inside the grid. Expanded
+   footprints count hits before adding one weight of `hits/n_fp²` per cell.
 
 When all four corners fall in the same rectangular cell, it receives the full
-weight immediately. Otherwise, adaptive subdivision targets about three samples
-per cell width, with `n` clamped to `2:20`.
+weight immediately. Automatic sampling chooses a base factor per file from
+three times the median footprint extent in grid cells, rounded up and clamped
+to `2:20`. Use `n_oversample=10` or `--nOversample 10` to set the base factor
+explicitly.
+
+For a multi-cell footprint, let `e` be the larger continuous latitude or longitude
+extent in cell units, and `span` the larger floored corner-index span.
+The required factor is `req = max(span + 1, ceil(3e))`. Use `n_fp = n`
+when the base factor `n` meets the requirement. Otherwise use `n_fp = req`
+up to 256 per side, and count and skip footprints that need a larger expansion.
+
+Compared with the previous fixed-factor rule, single-cell footprints and
+multi-cell footprints with `req <= n` contribute bit-identical updates.
+Cells touched exclusively by those footprints retain bit-identical results
+at the same accumulation order. Footprints with `req > n` can change weights or
+coverage, including footprints the old longitude-span check dropped. On fine
+grids with an automatic base factor, expansion can affect roughly the larger
+half of the extent distribution, including larger TROPOMI footprints at
+0.05°. At 1° the TROPOMI changes are confined to polar regions.
+With `n_oversample=1`, single-cell footprints still get unit weight and
+boundary-straddling footprints now use at least two samples per side.
+NetCDF records `rectangular_oversample_skipped` for every rectangular quad run,
+including zero. Zarr records nonzero counts by input window in each science
+variable's `processing_provenance.rectangular_oversample_skip_runs`. Reruns
+replace an earlier count for the same window, including with zero. With independent masks
+this geometry count includes skipped footprints whose value for that variable
+is missing if another variable is finite. Verbose runs warn when skips occur.
+
+Rectangular input screening requires all corners to lie strictly inside the grid
+domain, whose longitude bounds may be ±180°, and the longitude span to be below
+50°.
+
+Rectangular subdivision interpolates linearly in latitude and longitude.
+In the near-pole approximation, physical length per degree of longitude along an edge grows as
+`sec²(λ)`, where `λ` is measured from the edge centre. Uniform longitude
+sampling underweights the outer longitude cells relative to the footprint
+centre. The edge-to-centre length excess `sec²(Δλ/2) − 1` is about 2% at a
+16° span and 17% at 45°. The equatorward sag of the interpolated edge relative
+to a geodesic shifts weight toward the equatorward latitude row. Use HEALPix or
+cubed-sphere grids for polar analyses.
 
 On cubed-sphere and HEALPix grids, all quadrilateral footprints are subdivided
 on unit vectors. The adaptive rule uses four samples per mean cell spacing
 along the longest corner-to-corner span, with `n` clamped to `4:24`. See the
 [cubed-sphere](docs/src/cubed_sphere.md) and [HEALPix](docs/src/healpix.md) pages.
-Use `n_oversample=10` or `--nOversample 10` to set a fixed count on either grid
-type.
+Use `n_oversample=10` or `--nOversample 10` to set a fixed count on these grids.
 
 For circular products such as GOSAT, use `CircularFootprintGridding` or
 `--footprint circle`. The footprint can be represented by four bounding

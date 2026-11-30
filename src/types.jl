@@ -256,6 +256,12 @@ abstract type AbstractGriddingMethod end
 """Largest explicit footprint oversampling factor per side (1024)."""
 const N_OVERRIDE_MAX = 1024
 
+"""Target number of rectangular sub-pixel samples per cell width."""
+const RECT_OVERSAMPLE_PER_CELL = 3
+
+"""Largest per-side subdivision factor used to expand a wide rectangular quad."""
+const RECT_WIDE_OVERSAMPLE_MAX = 256
+
 const _N_OVERSAMPLE_ERROR = "n_oversample must be an integer in 1:$N_OVERRIDE_MAX or nothing"
 
 _validate_n_oversample(::Nothing, message=_N_OVERSAMPLE_ERROR) = nothing
@@ -269,8 +275,10 @@ end
     SubpixelGridding(; n_oversample=nothing)
 
 Footprint-aware gridding by sampling an `n × n` grid of subpoints inside each
-quadrilateral footprint. Set `n_oversample` to an integer in `1:1024` to use a fixed
-sample count, or leave it as `nothing` to use the grid's default.
+quadrilateral footprint. Set `n_oversample` to an integer in `1:1024`, or leave it
+as `nothing` to use the grid's default. On rectangular grids this sets the minimum
+subdivision factor for multi-cell footprints. Single-cell footprints take the
+unit-weight fast path. Spherical grids use an explicit factor as a fixed sample count.
 """
 struct SubpixelGridding <: AbstractGriddingMethod
     n_oversample::Union{Nothing,Int}

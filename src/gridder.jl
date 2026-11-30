@@ -10,6 +10,28 @@ are used by default; pass `footprint_method=CircularFootprintGridding(...)` for
 circular products such as GOSAT. Circular footprints can be read from
 `lat_bnd`/`lon_bnd` or from center `lat`/`lon` plus `radius`.
 
+On a rectangular grid, single-cell quads receive unit weight through the fast path.
+For multi-cell quads, the required factor is `req = max(span + 1, ceil(3e))`. Here
+`span` is the larger floored corner-index span and `e` is the larger continuous
+extent in cell units. The base factor applies when it meets the requirement.
+Otherwise the run expands up to `$RECT_WIDE_OVERSAMPLE_MAX` per side and counts
+any footprint requiring a larger expansion as skipped. Even at
+`n_oversample=1`, multi-cell footprints need at least two samples per side.
+Each retained sample contributes `1/n_fp²`, summing to 1 when all samples are
+inside the grid. Expanded footprints add one weight of `hits/n_fp²` per cell.
+Compared with the previous fixed-factor rule, footprints with `req <= n`
+retain their arithmetic and cells touched only by those footprints and the
+single-cell fast path retain their bits. Outputs can change for `req > n`,
+including footprints previously dropped and multi-cell footprints at
+`n_oversample=1`. Rectangular subdivision interpolates linearly in latitude
+and longitude. Use HEALPix or cubed-sphere grids for polar analyses.
+
+NetCDF records `rectangular_oversample_skipped` for every rectangular quad run.
+Zarr records nonzero counts by input window in each variable's processing
+provenance. A rerun replaces the earlier count for that window, including
+with zero. Under independent masks the count includes skipped footprints missing that variable
+if another variable is finite.
+
 To archive Float64 results exactly, use Float64 accumulators and set `[output]`
 `precision = "float64"`, `significant_digits_mean = "none"`, and
 `significant_digits_std = "none"`, with `fill_value = nan`. For tiled sequential runs, use Float64
@@ -29,7 +51,8 @@ nearly equal child means can dominate a small parent standard deviation.
 - `time_spec::TimeSpec`: Temporal binning parameters
 
 # Keyword Arguments
-- `n_oversample=nothing`: Sub-pixel factor in `1:1024`. `nothing` uses the grid's default.
+- `n_oversample=nothing`: Sub-pixel factor in `1:1024`. Multi-cell rectangular
+  quadrilaterals use it as a minimum. `nothing` uses the grid's default.
 - `footprint_method::AbstractGriddingMethod=SubpixelGridding()`: Footprint geometry method.
 - `variable_masks=nothing`: Use the config policy or override it with `SharedMasks()`
   or `IndependentMasks()`. Independent masks screen each variable separately.
@@ -155,7 +178,8 @@ function _grid_l2(backend, config, spec, time_spec, run, source, geometry_precis
     (; snapshots, step, time_long_name, status) = _l2_schedule(time_spec)
     windows = [_l2_window(time_spec, d, step) for d in snapshots]
     days = _run_input_files(source, windows)
-    metadata = InputMetadata(config, source, days)
+    rectangular_quad = spec isa RectangularGridSpec && run.method isa SubpixelGridding
+    metadata = InputMetadata(config, source, days; rectangular_quad)
     n_times = length(snapshots)
     acc1, acc2 = accumulator_shape(spec)
 
@@ -199,8 +223,14 @@ function _grid_l2(backend, config, spec, time_spec, run, source, geometry_precis
         _close_output_dataset!(ds, metadata)
     end
 
+    skipped = metadata.rectangular_oversample_skipped
+    if run.verbose && skipped !== nothing && skipped > 0
+        @warn "Skipped rectangular footprints requiring oversampling above the expansion cap" count=skipped max_factor=RECT_WIDE_OVERSAMPLE_MAX
+    end
+
     if run.zarr_out !== nothing
-        _write_zarr_provenance!(run.zarr_out, config, metadata, run.command, run.masks, run.min_weight, run.compute_std)
+        _write_zarr_provenance!(run.zarr_out, config, metadata, run.command, run.masks, run.min_weight,
+                                run.compute_std, extrema(keys(days)))
         consolidate_zarr!(run.zarr_out)
         run.zarr_meta === nothing ||
             write_zarr_meta_json(run.zarr_meta, spec, variables; epoch=run.zarr_epoch)

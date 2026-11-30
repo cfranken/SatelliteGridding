@@ -142,7 +142,9 @@ function _test_rectangular_l2_std(dir, backend, accumulator_precision)
     target = (0.25, 0.75, 0.25, 0.75)
     half_target = (0.65, 1.35, 0.25, 0.75)  # Half in each of two cells.
     singleton = (3.65, 4.35, 0.25, 0.75)   # One sounding, two fractional cells.
-    wide = (2.1, 5.9, 2.1, 5.9)           # Sixteen cells, one sub-sample per cell.
+    wide = (2.1, 5.9, 2.1, 5.9)           # Factor 12, nine midpoints in each of sixteen cells.
+    wide_weight = 9 / 12^2
+    weight_atol = 2eps(wide_weight)
     dates = DateTime(2020, 1, 1):Day(1):DateTime(2020, 1, 4)
     tiled = TimeSpec(first(dates), first(dates), Day(4))
     rolling = TimeSpec(dates[2], dates[3], Day(1); sample_step=Day(1), window_halfwidth_days=1)
@@ -172,7 +174,9 @@ function _test_rectangular_l2_std(dir, backend, accumulator_precision)
             grid_l2(config, spec, times; outfile=seq, options...)
             Dataset(ka) do dk
                 Dataset(seq) do ds
-                    @test dk["n"][:, :, :] == ds["n"][:, :, :]
+                    # Repeated additions of 1/12² can round differently across
+                    # accumulator precisions for the expanded footprint.
+                    @test all(isapprox.(dk["n"][:, :, :], ds["n"][:, :, :]; rtol=0, atol=weight_atol))
                     for (time, days) in enumerate(windows)
                         values = vcat(daily[days]...)
                         weights = vcat(([ones(length(day) - 1); 0.5] for day in daily[days])...)
@@ -194,7 +198,7 @@ function _test_rectangular_l2_std(dir, backend, accumulator_precision)
                             @test dk["n"][col, 1, time] == 0.5
                             @test dk["signal_std"][col, 1, time] == ds["signal_std"][col, 1, time] == 0
                         end
-                        @test dk["n"][3:6, 3:6, time] == fill(1/16, 4, 4)
+                        @test all(isapprox.(dk["n"][3:6, 3:6, time], wide_weight; rtol=0, atol=weight_atol))
                         @test all(iszero, dk["signal_std"][3:6, 3:6, time])
                     end
                 end

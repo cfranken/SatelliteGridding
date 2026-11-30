@@ -85,11 +85,11 @@ time_spec = TimeSpec(
 
 ## grid_l2(config, grid_spec, time_spec;
 ##         outfile = "tropomi_sif_july2019.nc",
-##         n_oversample = 10)    # 10×10 sub-pixels per footprint
+##         n_oversample = 10)    # Baseline of 10×10 sub-pixels for multi-cell quads
 
 # ### Key Options
 #
-# - `n_oversample`: Sub-pixel subdivision factor. Higher = more accurate spatial
+# - `n_oversample`: Base sub-pixel subdivision factor for rectangular quads. Higher = more accurate spatial
 #   distribution but slower. Default: auto-computed from footprint/grid ratio.
 # - `compute_std`: Set to `true` to also compute per-cell standard deviation.
 # - `backend`: Compute backend — `nothing` (sequential Welford), `CPU()` (KA parallel),

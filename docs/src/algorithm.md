@@ -34,15 +34,15 @@ avoids allocations and works efficiently in GPU kernels.
 
 ### Step 2: Sub-Pixel Computation
 
-The quadrilateral is subdivided into `n×n` sub-pixels by:
+The quadrilateral is subdivided into `n_fp × n_fp` sub-pixels:
 
-1. Dividing edge 1→2 into `n` equally-spaced points
-2. Dividing edge 4→3 into `n` equally-spaced points
+1. Dividing edge 1→2 into `n_fp` equally spaced points
+2. Dividing edge 4→3 into `n_fp` equally spaced points
 3. Connecting corresponding points across the two edges
-4. Subdividing each connecting line into `n` interior points
+4. Subdividing each connecting line into `n_fp` interior points
 
-This produces `n²` sub-pixel positions that fill the footprint. Each sub-pixel
-carries weight `1/n²`.
+Each retained sample contributes `1/n_fp²`, summing to 1 when all samples are
+inside the grid.
 
 ```
     4 ────────────── 3
@@ -58,13 +58,25 @@ carries weight `1/n²`.
 Each sub-pixel is assigned to the grid cell it falls in (via `floor` of its
 fractional grid index). The observation value is accumulated into that cell
 with the sub-pixel's weight on both the sequential and rectangular KA paths.
+Expanded footprints count hits first and apply one weight of `hits/n_fp²`
+per occupied cell.
 
 **Fast path**: If all 4 corners fall in the same grid cell, the footprint is
 entirely within one cell. The full observation is assigned with weight 1 (no
 sub-pixel computation needed).
 
-**Skip path**: If the footprint's longitude extent exceeds `n` grid cells,
-it's too wide for meaningful oversampling and is skipped.
+Rectangular input screening requires all four corners strictly inside the domain
+and a longitude span below 50°. On global grids with longitude bounds of ±180°,
+this excludes footprints crossing that seam.
+
+Rectangular subdivision is linear in latitude and longitude. In the near-pole
+approximation, physical length per degree of longitude along an edge grows as `sec²(λ)`,
+where `λ` is measured from the edge centre. Uniform longitude sampling
+underweights the outer longitude cells relative to the footprint centre.
+The edge-to-centre length excess `sec²(Δλ/2) − 1` is about 2% at
+`Δλ = 16°` and 17% at `Δλ = 45°`. Separately, the interpolated edge sags
+equatorward relative to the geodesic by `O(Δλ²)`, shifting weight toward the
+equatorward latitude row. Use HEALPix or cubed-sphere grids for polar analyses.
 
 ### Spherical Footprints
 
@@ -118,17 +130,47 @@ Out-of-grid samples are dropped without renormalizing the remaining weights.
 
 ### Choosing `n` on Rectangular Grids
 
-With automatic oversampling, each batch uses the median of its footprints'
+With automatic oversampling, each input file uses the median of its footprints'
 larger latitude or longitude extent measured in grid cells.
 
 ```
 n = clamp(ceil(3 × median_extent), 2, 20)
 ```
 
-This aims for ~3 sub-pixels per grid cell width. Typical values:
-- TROPOMI at 1° grid: n ≈ 3
-- TROPOMI at 0.05° grid: n ≈ 10–15
-- OCO-2 at 1° grid: n ≈ 2
+An explicit `n_oversample` or CLI `--nOversample` sets the base factor `n`,
+which is the minimum for multi-cell footprints. Let `e` be the larger continuous
+extent in cell units, and let `span` be the larger difference between maximum
+and minimum floored corner indices along the two axes.
+
+```
+req = max(span + 1, ceil(3 × e))
+```
+
+A zero span takes the single-cell fast path. Otherwise use `n_fp = n` when
+`req ≤ n`, or `n_fp = req` when expanding and `req ≤ 256`. A footprint that
+requires an expansion above 256 is skipped and counted. An explicit base
+factor above 256 still applies when it meets the requirement. Both sequential
+and KernelAbstractions gridding use this rule.
+
+Compared with the previous fixed-factor rule, single-cell footprints and
+multi-cell footprints with `req ≤ n` contribute bit-identical updates.
+Cells touched exclusively by those footprints retain bit-identical results
+at the same accumulation order. Footprints with `req > n` can change weights or
+coverage, including footprints the old longitude-span check dropped. With
+automatic `n` on fine grids, expansion can affect roughly the larger half of
+the extent distribution, including larger TROPOMI footprints on 0.05° grids.
+At 1° the TROPOMI changes are confined to polar regions. With
+`n_oversample=1`, boundary-straddling footprints now use at least two samples
+per side, and the single-cell fast path still assigns unit weight.
+
+The global NetCDF attribute `rectangular_oversample_skipped` counts skips for
+every rectangular quad run, including zero. Zarr records nonzero counts in each
+science variable's `processing_provenance.rectangular_oversample_skip_runs`,
+keyed by input date range or a one-based index into `input_file_lists`. A
+rerun replaces the count for that window, including with zero. With independent
+masks, the per-variable skip count includes footprints missing that variable if another
+variable is finite. Verbose runs warn when skips occur. Each occurrence counts
+if tiled windows include a file more than once. KA replay is excluded.
 
 ## Averaging Methods
 

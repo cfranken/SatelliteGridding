@@ -172,9 +172,29 @@ _zarr_matching_deviation(::IndependentMasks, attrs, name) =
     get(attrs, _STATISTIC_ROLE, nothing) == "population_std" &&
     get(attrs, _STATISTIC_MEAN, nothing) == name
 
+function _record_rect_oversample_skips!(provenance, window, source_files, skipped)
+    skipped === nothing && return nothing
+    key = "rectangular_oversample_skip_runs"
+    runs = get(provenance, key, Any[])
+    matching = findall(runs) do run
+        all(get(run, field, nothing) == value for (field, value) in window) ||
+            (source_files !== nothing && get(run, "input_file_list", nothing) == source_files)
+    end
+    record = merge(window, Dict("count" => skipped))
+    if isempty(matching)
+        skipped == 0 && return nothing
+        push!(runs, record)
+    else
+        runs[first(matching)] = record
+        deleteat!(runs, matching[2:end])
+    end
+    provenance[key] = runs
+    nothing
+end
+
 # Like consolidate_zarr!, this helper needs no Zarr package dependency.
 function _write_zarr_provenance!(path, config::DataSourceConfig, metadata::InputMetadata, command, masks,
-                                 min_weight, compute_std)
+                                 min_weight, compute_std, input_date_range)
     policy = _mask_policy_name(masks)
     globals_file = joinpath(path, ".zattrs")
     globals = isfile(globals_file) ? JSON.parsefile(globals_file) : Dict{String,Any}()
@@ -186,6 +206,8 @@ function _write_zarr_provenance!(path, config::DataSourceConfig, metadata::Input
     end
     software = _software_provenance()
     source_files = metadata.input_file_list === nothing ? nothing : JSON.parse(metadata.input_file_list)
+    skipped = metadata.rectangular_oversample_skipped
+    start_date, stop_date = input_date_range
     for name in _output_variables(config)
         file = joinpath(path, name, ".zattrs")
         attrs = JSON.parsefile(file)
@@ -216,10 +238,15 @@ function _write_zarr_provenance!(path, config::DataSourceConfig, metadata::Input
         else
             delete!(provenance, "valid_with")
         end
-        if source_files !== nothing
+        window = if source_files === nothing
+            Dict("start_date" => string(start_date), "stop_date" => string(stop_date))
+        else
             lists = get!(provenance, "input_file_lists", Any[])
-            source_files in lists || push!(lists, source_files)
+            index = findfirst(==(source_files), lists)
+            index === nothing && (index = length(push!(lists, source_files)))
+            Dict("input_file_list_index" => index)
         end
+        _record_rect_oversample_skips!(provenance, window, source_files, skipped)
         variable_attributes = get(metadata.variable_attributes, name, nothing)
         # Units are replaced only by a run that knows them, so an additive store keeps
         # units an earlier run wrote (the store itself no longer guesses them).

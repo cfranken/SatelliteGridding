@@ -58,7 +58,61 @@ Returns an integer in `[n_min, n_max]`.
 function compute_n_oversample(footprint_extent::Real, cell_size::Real;
                               n_min::Int=2, n_max::Int=20)
     ratio = footprint_extent / cell_size
-    clamp(ceil(Int, ratio * 3), n_min, n_max)
+    clamp(ceil(Int, ratio * RECT_OVERSAMPLE_PER_CELL), n_min, n_max)
+end
+
+@inline function _rectangular_corner_extent(corners, fp)
+    lo, hi = extrema(ntuple(k -> @inbounds(corners[fp, k]), Val(4)))
+    span = Int(floor(Int32, hi)) - Int(floor(Int32, lo))
+    span, hi - lo
+end
+
+# Use 1 for the single-cell fast path and 0 when expansion would exceed the cap.
+@inline function _rectangular_factor(span, extent, n)
+    iszero(span) && return 1
+    req = max(span + 1, ceil(Int, Float64(RECT_OVERSAMPLE_PER_CELL) * extent))
+    req <= n && return n
+    req <= RECT_WIDE_OVERSAMPLE_MAX ? req : 0
+end
+
+function _rectangular_factors(lat, lon, n, n_pixels=size(lat, 1))
+    factors = Vector{Int}(undef, n_pixels)
+    @inbounds for fp in eachindex(factors)
+        lat_span, lat_extent = _rectangular_corner_extent(lat, fp)
+        lon_span, lon_extent = _rectangular_corner_extent(lon, fp)
+        factors[fp] = _rectangular_factor(max(lat_span, lon_span), max(lat_extent, lon_extent), n)
+    end
+    factors
+end
+
+_all_rect_quad_base(factors, n) = all(factor -> factor == 1 || factor == n, factors)
+
+# Keep the base footprints in input order, then visit each expanded factor
+# in ascending order on both CPU paths.
+function _foreach_rect_quad_group(f, factors, n)
+    if _all_rect_quad_base(factors, n)
+        f(Base.OneTo(length(factors)), n)
+        return 0
+    end
+
+    base_rows = Int[]
+    wide_rows = [Int[] for _ in 1:RECT_WIDE_OVERSAMPLE_MAX]
+    skipped = 0
+    for (fp, factor) in enumerate(factors)
+        if factor == 1 || factor == n
+            push!(base_rows, fp)
+        elseif iszero(factor)
+            skipped += 1
+        else
+            push!(wide_rows[factor], fp)
+        end
+    end
+
+    isempty(base_rows) || f(base_rows, n)
+    for (factor, rows) in enumerate(wide_rows)
+        isempty(rows) || f(rows, factor)
+    end
+    skipped
 end
 
 """
@@ -228,10 +282,11 @@ and sub-sample coordinates are rounded to the point storage type (matching
 unavailable, all steps execute in `Float32` and boundary cell assignments may
 differ from the sequential path.
 
-Sets `skip_flag[fp] = 2` if the footprint's longitude extent `>= n` (too wide
-to oversample meaningfully) or if a single-cell fast-path footprint falls
+This fixed-buffer primitive sets `skip_flag[fp] = 2` if the footprint's longitude
+cell-index span is `>= n` or if a single-cell fast-path footprint falls
 outside `1..n_lon × 1..n_lat`. For single-cell fast-path footprints inside the
 grid, stores the cell index in position 1 and marks all other positions `-1`.
+Use [`accumulate_batch!`](@ref) for adaptive rectangular accumulation.
 
 Sub-pixels outside `1..n_lon × 1..n_lat` are marked `-1` and dropped without
 renormalizing remaining sub-pixel weights (`1/n²`), keeping boundary-cell
@@ -271,14 +326,14 @@ function _compute_footprint_indices_ka!(backend,
                                         n::Int,
                                         n_lon::Integer,
                                         n_lat::Integer,
-                                        ::Type{P}) where {P<:AbstractFloat}
+                                        ::Type{P}, planned::Val=Val(false)) where {P<:AbstractFloat}
     n_fp = size(lat_corners, 1)
     baseline_zero = zero(_ka_float64_type(backend))
     point_zero = zero(P)
     kernel! = _compute_indices_kernel!(backend)
     kernel!(ix_out, iy_out, skip_flag, lat_corners, lon_corners,
             Int32(n), Int32(n_lon), Int32(n_lat),
-            baseline_zero, point_zero, ndrange=n_fp)
+            baseline_zero, point_zero, planned, ndrange=n_fp)
     KernelAbstractions.synchronize(backend)
     nothing
 end
@@ -287,7 +342,8 @@ end
                                           lat_corners, lon_corners,
                                           n::Int32, n_lon::Int32, n_lat::Int32,
                                           baseline_zero::B,
-                                          point_zero::P) where {B<:AbstractFloat,P<:AbstractFloat}
+                                          point_zero::P,
+                                          ::Val{Planned}) where {B<:AbstractFloat,P<:AbstractFloat,Planned}
     fp = @index(Global)
 
     @inbounds begin
@@ -337,8 +393,8 @@ end
                     iy_out[fp, k] = Int32(-1)
                 end
             end
-        elseif dim_lon >= n
-            # Too wide: skip this footprint
+        elseif !Planned && dim_lon >= n
+            # The public fixed-buffer primitive retains its original width check.
             skip_flag[fp] = Int32(2)
             for k in Int32(1):nsq
                 ix_out[fp, k] = Int32(-1)
@@ -809,7 +865,7 @@ end
         if next_cell != cell
             if hits > 0
                 _scatter_ka_cell!(sums, weights, pass, values, reference,
-                                  fp, cell, T(hits) / T(denominator), n_vars, atomic)
+                                  fp, cell, _ka_hit_weight(T, hits, denominator), n_vars, atomic)
             end
             cell, hits = next_cell, 0
         end
@@ -817,7 +873,7 @@ end
     end
     if hits > 0
         _scatter_ka_cell!(sums, weights, pass, values, reference,
-                          fp, cell, T(hits) / T(denominator), n_vars, atomic)
+                          fp, cell, _ka_hit_weight(T, hits, denominator), n_vars, atomic)
     end
     nothing
 end
@@ -869,8 +925,10 @@ end
     return (k -> @inbounds cells[offset + k]), occupied
 end
 
-@inline _rect_sample_denominator(counts, fp) = @inbounds Int(counts[fp])
-@inline _rect_sample_denominator(count::Int, fp) = count
+@inline _rect_sample_denominator(counts, fp, T) = @inbounds Int(counts[fp])
+@inline _rect_sample_denominator(count::Int, fp, T) = count
+# A fixed 256 × 256 quad has more samples than Float16 can represent.
+@inline _rect_sample_denominator(count::Int, fp, ::Type{Float16}) = Float32(count)
 
 @inline function _scatter_circular_footprint!(sums, weights, pass, ix, iy, counts, skip,
                                               values, reference, fp, nsq, n_vars, atomic,
@@ -884,7 +942,7 @@ end
             _scatter_ka_cell!(sums, weights, pass, values, reference, fp, cell, one(T), n_vars, atomic)
         end
     elseif flag == 0
-        denominator = _rect_sample_denominator(counts, fp)
+        denominator = _rect_sample_denominator(counts, fp, T)
         denominator > 0 || return nothing
         cell_at = k -> _rect_sample_cell(ix, iy, fp, k, n_lon, n_lat)
         ids = hits = _empty_ka_histogram()
@@ -983,7 +1041,7 @@ function _scatter_rectangular!(::CPU, sums, weights, pass, ix, iy, ::Nothing, sk
                                values, reference, nsq, n_vars)
     T = eltype(weights)
     w = one(T) / T(nsq)
-    for fp in axes(ix, 1)
+    for fp in eachindex(skip)  # skip bounds the batch; reused index buffers may be longer
         _scatter_rectangular_footprint!(sums, weights, pass, ix, iy, skip, values, reference,
                                        fp, nsq, w, n_vars, Val(false))
     end
@@ -992,7 +1050,7 @@ end
 
 function _scatter_rectangular!(::CPU, sums, weights, pass, ix, iy, counts::Union{Int,AbstractVector}, skip,
                                values, reference, nsq, n_vars)
-    for fp in axes(ix, 1)
+    for fp in eachindex(skip)
         scratch = _OwnedCircularIndices(ix, iy, fp)
         _scatter_circular_footprint!(sums, weights, pass, ix, iy, counts, skip,
                                     values, reference, fp, nsq, n_vars, Val(false), scratch, 0)
@@ -1003,7 +1061,7 @@ end
 function _scatter_rectangular!(backend, sums, weights, pass, ix, iy, ::Nothing, skip,
                                values, reference, nsq, n_vars)
     _accumulate_rectangular_ka!(backend, _KA_WORKGROUP_SIZE)(
-        sums, weights, pass, ix, iy, skip, values, reference, nsq, n_vars, Val(true); ndrange=size(ix, 1))
+        sums, weights, pass, ix, iy, skip, values, reference, nsq, n_vars, Val(true); ndrange=length(skip))
     KernelAbstractions.synchronize(backend)
     nothing
 end
@@ -1011,7 +1069,7 @@ end
 function _scatter_rectangular!(backend, sums, weights, pass, ix, iy, counts::Union{Int,AbstractVector}, skip,
                                values, reference, nsq, n_vars)
     _accumulate_circular_ka!(backend, _KA_WORKGROUP_SIZE)(
-        sums, weights, pass, ix, iy, counts, skip, values, reference, nsq, n_vars, Val(true); ndrange=size(ix, 1))
+        sums, weights, pass, ix, iy, counts, skip, values, reference, nsq, n_vars, Val(true); ndrange=length(skip))
     KernelAbstractions.synchronize(backend)
     nothing
 end
