@@ -247,7 +247,52 @@
         r = parse("ch4", "1.6e3 < x < 2.2e3")
         @test r.op == :between && r.lo ≈ 1600.0 && r.hi ≈ 2200.0
 
-        @test_throws ErrorException parse("var", "not a filter")
+        @test parse("mode", "x ≤ +1e0").op == :le
+        @test parse("mode", "≥ .5").op == :ge
+        r = parse("mode", "−1<x≤1.")
+        @test r.op == :between && r.lo == -1 && r.hi == 1 && r.upper.inclusive
+        @test parse("/Metadata/MeasurementMode", 1).op == :eq
+
+        for expr in ("0 < wrong < 2", "0 < 1 < 2", "1+2", "== 1e+", "<= 1e999",
+                     "== NaN", "== Inf", "== 1 || x == 4", "== 1\n> 0",
+                     true, Inf, [1, 2], Dict("mode" => "== 0"))
+            @test_throws ArgumentError parse("mode", expr)
+        end
+        for path in ("", "/", "Metadata//MeasurementMode", "Metadata/")
+            @test_throws ArgumentError parse(path, "== 1")
+        end
+
+        mktempdir() do dir
+            path = joinpath(dir, "config.toml")
+            prefix = "[grid]\nsignal = \"signal\"\n"
+            for (body, diagnostic) in (
+                ("[filters]\nflag = 0", "use [filter]"),
+                ("[fitler]\nflag = 0", "unknown table [fitler]"),
+                ("[options.filter]\nflag = 0", "[options.filter] is not a filter section"),
+                ("[filter]\nMetadata.MeasurementMode = \"== 0\"", "[filter] \"Metadata\""),
+                ("[filter]\n\"Metadata/MeasurementMode\" = \"0 < y < 2\"", "\"Metadata/MeasurementMode\""),
+            )
+                write(path, prefix * body)
+                err = try
+                    load_config(path)
+                catch e
+                    e
+                end
+                @test err isa ArgumentError
+                @test occursin(path, sprint(showerror, err))
+                @test occursin(diagnostic, sprint(showerror, err))
+            end
+            write(path, "filter = 2\n" * prefix)
+            @test_throws ArgumentError load_config(path)
+
+            # Quoted and bare simple keys map to the same variable name.
+            for key in ("Quality_Flag", "\"Quality_Flag\"")
+                write(path, prefix * "[filter]\n$key = \"<= 0\"")
+                @test only(load_config(path).filters).variable == "Quality_Flag"
+            end
+        end
+
+        @test_throws ArgumentError parse("var", "not a filter")
     end
 
     @testset "GridSpec construction" begin
