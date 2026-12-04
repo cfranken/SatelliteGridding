@@ -199,7 +199,7 @@ function _process_center_file!(grid_data, grid_weights, work, filepath, progress
         return nothing
     end
 
-    values, valid = _center_values(filepath, config, entry.idx, veg_indices, eltype(grid_data))
+    values, valid = _center_values(filepath, config, entry.idx, size(lat), veg_indices, eltype(grid_data))
     n_valid = count(valid)
     if n_valid > 0
         accumulate_center!(grid_data, grid_weights, entry.lat_idx, entry.lon_idx,
@@ -248,7 +248,7 @@ function _center_grid_indices(idx, lat, lon, grid_spec::RectangularGridSpec)
 end
 
 function _center_values(filepath::String, config::DataSourceConfig,
-                        idx, veg_indices::Bool, ::Type{T}) where {T}
+                        idx, pixel_shape, veg_indices::Bool, ::Type{T}) where {T}
     n_pixels = length(idx)
     n_vars = length(config.grid_vars)
     n_outputs = n_vars + length(config.derived)
@@ -287,7 +287,11 @@ function _center_values(filepath::String, config::DataSourceConfig,
         _mark_finite_center_rows!(valid, values, n_pixels, n_outputs)
     end
 
-    for passed in quality
+    expected_shape = transpose_data && length(pixel_shape) == 2 ? reverse(pixel_shape) : pixel_shape
+    for (rule, passed) in zip(config.filters, quality)
+        size(passed) == expected_shape ||
+            throw(DimensionMismatch("Filter variable '$(rule.variable)' has shape $(size(passed)); " *
+                                    "expected center-pixel shape $expected_shape"))
         _apply_center_quality!(valid, idx, passed, transpose_data)
     end
 

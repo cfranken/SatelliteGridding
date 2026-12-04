@@ -404,6 +404,23 @@ variable path, and the value is a filter expression.
 
 ### Filter Expressions
 
+Inside `[filter]`, quote variable paths that contain `/` (or other special
+characters). Simple TOML keys may be quoted or bare. Quote the comparison on
+the right. For example, to select OCO-2 SIF Lite nadir (0) and glint (1):
+
+```toml
+[filter]
+"Quality_Flag" = "== 0"
+"Metadata/MeasurementMode" = "0 <= x <= 1"
+```
+
+Use literal `x` for the observation in a range. ASCII `<=` and `>=` and their
+Unicode equivalents `≤` and `≥` are accepted. Bounds must be finite numbers;
+decimal and scientific notation are supported. Each filter variable must have
+one value per observation in geolocation order; a singleton is not broadcast
+over a swath. Unrecognized top-level tables are rejected so a misspelled
+filter section cannot be ignored.
+
 | Syntax | Meaning | Example |
 |:-------|:--------|:--------|
 | `"< value"` | Less than | `"< 80"` |

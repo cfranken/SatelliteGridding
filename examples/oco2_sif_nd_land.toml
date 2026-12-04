@@ -11,6 +11,6 @@ sifdaily_nd_land = "Daily_SIF_757nm"
 sif757_nd_land = "Science/SIF_757nm"
 sif771_nd_land = "Science/SIF_771nm"
 [filter]
-Quality_Flag = "== 0"
+"Quality_Flag" = "== 0"
 "Metadata/MeasurementMode" = "== 0"
 "Science/sounding_land_fraction" = "> 50"

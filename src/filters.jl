@@ -107,6 +107,21 @@ _spatial_mask(::AbstractSphericalGridSpec, lat_bounds, lon_bounds) = trues(size(
 _combine_quality(spatial::Bool, quality::Bool) = spatial & quality
 _combine_quality(::Missing, ::Bool) = missing
 
+# Length alone cannot distinguish two differently ordered swath axes. Use
+# product dimension names when comparable; aliases and singleton axes are common.
+_non_singleton_dimensions(var; skip=nothing) =
+    [String(name) for (i, name) in enumerate(dimnames(var)) if i != skip && size(var, i) != 1]
+
+function _check_filter_dimensions(var, path, reference)
+    reference === nothing && return nothing
+    dims = _non_singleton_dimensions(var)
+    if dims != reference && length(dims) == length(reference) && Set(dims) == Set(reference)
+        throw(DimensionMismatch("Filter variable '$path' has sounding axes $dims, " *
+                                "but geolocation uses $reference; align the axes before gridding"))
+    end
+    nothing
+end
+
 """
     apply_filters(dataset, config, lat_bounds, lon_bounds, grid_spec) -> Vector{Int}
 
@@ -118,10 +133,15 @@ before accumulation.
 """
 function apply_filters(dataset, config::DataSourceConfig,
                        lat_bounds::AbstractMatrix, lon_bounds::AbstractMatrix,
-                       spec::AbstractGridSpec)::Vector{Int}
+                       spec::AbstractGridSpec; sounding_dimensions=nothing)::Vector{Int}
     mask = _spatial_mask(spec, lat_bounds, lon_bounds)
     for rule in config.filters
-        data = _read_numeric_array(_nc_variable(dataset, rule.variable), _quality_decoder(rule))
+        var = _nc_variable(dataset, rule.variable)
+        _check_filter_dimensions(var, rule.variable, sounding_dimensions)
+        data = _read_numeric_array(var, _quality_decoder(rule))
+        ndims(data) > 0 && length(data) == length(mask) ||
+            throw(DimensionMismatch("Filter variable '$(rule.variable)' has shape $(size(data)); " *
+                                    "expected one value per sounding ($(length(mask)) values)"))
         mask .= _combine_quality.(mask, vec(data))
     end
     findall(mask)

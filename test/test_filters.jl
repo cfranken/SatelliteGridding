@@ -152,6 +152,99 @@
         end
     end
 
+    @testset "Nadir/glint filter through TOML and gridding" begin
+        mktempdir() do dir
+            file = joinpath(dir, "sif_20200101.nc")
+            Dataset(file, "c") do ds
+                defDim(ds, "sounding", 5)
+                defDim(ds, "nv", 4)
+                defDim(ds, "singleton", 1)
+                for name in ("lat", "lon")
+                    defVar(ds, name, Float32, ("sounding",))[:] = fill(0.5f0, 5)
+                end
+                defVar(ds, "lat_bounds", Float32, ("sounding", "nv"))[:, :] =
+                    repeat(Float32[0.25 0.25 0.75 0.75], 5, 1)
+                defVar(ds, "lon_bounds", Float32, ("sounding", "nv"))[:, :] =
+                    repeat(Float32[0.25 0.75 0.75 0.25], 5, 1)
+                defVar(ds, "signal", Float32, ("sounding",))[:] = [10, 20, 1000, 2000, 3000]
+                defVar(ds, "Quality_Flag", Int8, ("sounding",))[:] = [0, 0, 0, 0, 1]
+                meta = defGroup(ds, "Metadata")
+                defVar(meta, "MeasurementMode", Int8, ("sounding",))[:] = [0, 1, 4, 2, 0]
+                defVar(meta, "SingleMode", Int8, ("singleton",))[:] = [0]
+            end
+            cfg_path = joinpath(dir, "filters.toml")
+            prefix = """
+            filePattern = "sif_YYYYMMDD.nc"
+            folder = "$dir"
+            [basic]
+            lat = "lat"
+            lon = "lon"
+            lat_bnd = "lat_bounds"
+            lon_bnd = "lon_bounds"
+            [grid]
+            signal = "signal"
+            [center]
+            min_count = 1
+            [filter]
+            Quality_Flag = "<= 0"
+            """
+            gs = GridSpec(lat_min=0f0, lat_max=1f0, lon_min=0f0, lon_max=1f0, dlat=1f0, dlon=1f0)
+            ts = TimeSpec(DateTime(2020, 1, 1), DateTime(2020, 1, 1), Dates.Day(1))
+            for expr in ("-1 < x < 2", "0 <= x <= 1", "−1 < x ≤ 1")
+                write(cfg_path, prefix * "\"Metadata/MeasurementMode\" = \"$expr\"\n")
+                cfg = load_config(cfg_path)
+                for (i, grid_fn) in enumerate((grid_l2, grid_center))
+                    outfile = joinpath(dir, "filtered$i.nc")
+                    grid_fn(cfg, gs, ts; outfile, progress=false, verbose=false)
+                    Dataset(outfile) do ds
+                        @test ds["n"][1, 1, 1] ≈ 2
+                        @test ds["signal"][1, 1, 1] ≈ 15
+                    end
+                end
+            end
+
+            # A singleton field must never broadcast over the whole L2 swath.
+            write(cfg_path, prefix * "\"Metadata/SingleMode\" = \"-1 < x < 2\"\n")
+            cfg = load_config(cfg_path)
+            Dataset(file) do ds
+                lat = ds["lat_bounds"][:, :]
+                lon = ds["lon_bounds"][:, :]
+                @test_throws DimensionMismatch apply_filters(ds, cfg, lat, lon, gs)
+            end
+            @test_throws DimensionMismatch SatelliteGridding._center_values(
+                file, cfg, [CartesianIndex(1)], (5,), false, Float32)
+        end
+    end
+
+    @testset "Reject named sounding axes in the wrong order" begin
+        mktempdir() do dir
+            file = joinpath(dir, "swath.nc")
+            Dataset(file, "c") do ds
+                defDim(ds, "row", 2)
+                defDim(ds, "column", 3)
+                defDim(ds, "nv", 4)
+                for name in ("lat", "lon")
+                    defVar(ds, name, Float32, ("row", "column"))[:, :] = fill(0.5f0, 2, 3)
+                end
+                defVar(ds, "lat_bounds", Float32, ("row", "column", "nv"))[:, :, :] =
+                    reshape(repeat(Float32[0.25 0.25 0.75 0.75], 6, 1), 2, 3, 4)
+                defVar(ds, "lon_bounds", Float32, ("row", "column", "nv"))[:, :, :] =
+                    reshape(repeat(Float32[0.25 0.75 0.75 0.25], 6, 1), 2, 3, 4)
+                meta = defGroup(ds, "Metadata")
+                defVar(meta, "mode", Int8, ("column", "row"))[:, :] = Int8[4 0; 0 4; 4 4]
+            end
+            cfg = DataSourceConfig(Dict("lat" => "lat", "lon" => "lon",
+                    "lat_bnd" => "lat_bounds", "lon_bnd" => "lon_bounds"),
+                OrderedDict("a" => "a"), [FilterRule("Metadata/mode", :between, -1, 2)],
+                "*.nc", dir)
+            gs = GridSpec(lat_min=0f0, lat_max=1f0, lon_min=0f0, lon_max=1f0, dlat=1f0, dlon=1f0)
+            Dataset(file) do ds
+                @test_throws DimensionMismatch SatelliteGridding._prepare_l2_observations(
+                    ds, cfg, gs, SubpixelGridding(), nothing, file)
+            end
+        end
+    end
+
     @testset "apply_center_filters" begin
         lat = Float32[5 15 25; 35 45 55]
         lon = Float32[10 20 30; 40 50 60]
