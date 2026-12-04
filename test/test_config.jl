@@ -268,6 +268,11 @@
             for (body, diagnostic) in (
                 ("[filters]\nflag = 0", "use [filter]"),
                 ("[fitler]\nflag = 0", "unknown table [fitler]"),
+                ("[basic.filter]\n\"Metadata/MeasurementMode\" = \"-1 < x < 2\"", "[basic.filter] is not a filter section"),
+                ("[grid.filter]\nflag = 0", "[grid.filter] is not a filter section"),
+                ("[basic.filtter]\nflag = 0", "[basic] entry \"filtter\" must be a variable path"),
+                ("[[fitler]]\nflag = 0", "unknown array of tables [[fitler]]"),
+                ("[[filter]]\nflag = 0", "[filter] must be a table"),
                 ("[options.filter]\nflag = 0", "[options.filter] is not a filter section"),
                 ("[filter]\nMetadata.MeasurementMode = \"== 0\"", "[filter] \"Metadata\""),
                 ("[filter]\n\"Metadata/MeasurementMode\" = \"0 < y < 2\"", "\"Metadata/MeasurementMode\""),
@@ -282,6 +287,12 @@
                 @test occursin(path, sprint(showerror, err))
                 @test occursin(diagnostic, sprint(showerror, err))
             end
+            # A valid rule must not mask a second, misplaced rule.
+            write(path, prefix * "[filter]\nQuality_Flag = \"== 0\"\n[basic.filter]\n\"Metadata/MeasurementMode\" = \"-1 < x < 2\"")
+            @test_throws ArgumentError load_config(path)
+
+            write(path, prefix * "filter = \"signal_filter\"\n")
+            @test load_config(path).grid_vars["filter"] == "signal_filter"
             write(path, "filter = 2\n" * prefix)
             @test_throws ArgumentError load_config(path)
 
@@ -293,6 +304,17 @@
         end
 
         @test_throws ArgumentError parse("var", "not a filter")
+    end
+
+    @testset "Shipped TOML configs" begin
+        examples = readdir(joinpath(@__DIR__, "..", "examples"); join=true)
+        configs = filter(path -> endswith(path, ".toml"), examples)
+        @test !isempty(configs)
+        for path in configs
+            @testset "$(basename(path))" begin
+                @test load_config(path) isa DataSourceConfig
+            end
+        end
     end
 
     @testset "GridSpec construction" begin

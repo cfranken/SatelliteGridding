@@ -10,6 +10,16 @@ permissions:
   contents: read
 
 jobs:
+  toml:
+    name: TOML syntax (Taplo)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check project and example TOML
+        run: npm exec --yes --ignore-scripts --package=@taplo/cli@0.7.0 -- taplo check Project.toml docs/Project.toml examples/*.toml
+
   test:
     runs-on: ubuntu-latest
     strategy:

@@ -44,6 +44,8 @@ function load_config(config_path::String)::DataSourceConfig
         d = TOML.parsefile(config_path)
     end
 
+    endswith(config_path, ".json") || _check_filter_sections(d, config_path)
+
     basic = Dict{String,String}()
     if haskey(d, "basic")
         basic = Dict{String,String}(k => string(v) for (k, v) in d["basic"])
@@ -62,7 +64,6 @@ function load_config(config_path::String)::DataSourceConfig
     (isempty(grid_vars) && isempty(derived)) &&
         error("Config must define at least one output variable in [grid] or [derived]: $config_path")
 
-    endswith(config_path, ".json") || _check_filter_sections(d, config_path)
     filters = _parse_filters(d, config_path)
 
     file_pattern = string(get(d, "filePattern", ""))
@@ -182,14 +183,27 @@ const _CONFIG_TABLES = ("basic", "grid", "derived", "options", "center", "modis"
 function _check_filter_sections(d, config_path)
     for (key, value) in d
         key == "filters" && throw(ArgumentError("$config_path: use [filter], not [filters]"))
-        value isa AbstractDict || continue
-        key in _CONFIG_TABLES ||
-            throw(ArgumentError("$config_path: unknown table [$key]; filters belong in [filter]"))
-        # These tables permit extension options; don't silently ignore a nested filter.
-        if key in ("options", "center", "modis", "circle")
-            for name in keys(value)
-                name in (_FILTER_SECTIONS..., "filters", "fitler") &&
+        if !(key in _CONFIG_TABLES)
+            if value isa AbstractDict
+                throw(ArgumentError("$config_path: unknown table [$key]; filters belong in [filter]"))
+            elseif value isa AbstractVector && any(v -> v isa AbstractDict, value)
+                throw(ArgumentError("$config_path: unknown array of tables [[$key]]; filters belong in [filter]"))
+            end
+            continue
+        end
+        value isa AbstractDict ||
+            throw(ArgumentError("$config_path: [$key] must be a table, not a scalar or array"))
+        if key in ("basic", "grid", "options", "center", "modis", "circle")
+            is_mapping = key in ("basic", "grid")
+            for (name, entry) in value
+                # A scalar named "filter" can be a legitimate output variable.
+                is_container = entry isa AbstractDict || entry isa AbstractVector
+                if name in (_FILTER_SECTIONS..., "filters", "fitler") && (!is_mapping || is_container)
                     throw(ArgumentError("$config_path: [$key.$name] is not a filter section; use top-level [filter]"))
+                end
+                if is_mapping && is_container
+                    throw(ArgumentError("$config_path: [$key] entry $(repr(name)) must be a variable path, not a table or array"))
+                end
             end
         end
     end
