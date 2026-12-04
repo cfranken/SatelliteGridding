@@ -23,10 +23,10 @@ function _nc_variable(dataset, path::String)
     node[parts[end]]
 end
 
-function _read_bounds(var, raw=var.var[:])
+function _bounds_vertex_axis(var)
     shape = size(var)
     axes4 = findall(==(4), collect(shape))
-    isempty(axes4) && return raw
+    isempty(axes4) && return nothing
     # Size alone is ambiguous for four soundings. Prefer a named vertex axis;
     # retain the historical first size-4 axis when dimension names give no clue.
     names = lowercase.(String.(dimnames(var)))
@@ -34,7 +34,13 @@ function _read_bounds(var, raw=var.var[:])
         name = names[axis]
         occursin(r"vertex|vertices|corner|bound|bnd|^n?v$|^nv4$", name)
     end
-    axis = length(vertex_axes) == 1 ? only(vertex_axes) : first(axes4)
+    length(vertex_axes) == 1 ? only(vertex_axes) : first(axes4)
+end
+
+function _read_bounds(var, raw=var.var[:])
+    axis = _bounds_vertex_axis(var)
+    axis === nothing && return raw
+    shape = size(var)
     data = reshape(raw, shape)
     axis == ndims(var) && return reshape(data, :, 4)
     axis == 1 && return transpose(reshape(data, 4, :))

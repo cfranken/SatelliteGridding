@@ -62,26 +62,8 @@ function load_config(config_path::String)::DataSourceConfig
     (isempty(grid_vars) && isempty(derived)) &&
         error("Config must define at least one output variable in [grid] or [derived]: $config_path")
 
-    # Parse filters
-    filters = FilterRule[]
-
-    # New unified [filter] section with string expressions
-    if haskey(d, "filter")
-        for (var, expr) in d["filter"]
-            push!(filters, _parse_filter_expr(var, expr))
-        end
-    end
-
-    # Legacy format: separate filter_gt / filter_lt / filter_eq sections
-    for (key, value) in get(d, "filter_gt", Dict())
-        push!(filters, FilterRule(string(key), :gt, Float64(value)))
-    end
-    for (key, value) in get(d, "filter_lt", Dict())
-        push!(filters, FilterRule(string(key), :lt, Float64(value)))
-    end
-    for (key, value) in get(d, "filter_eq", Dict())
-        push!(filters, FilterRule(string(key), :eq, Float64(value)))
-    end
+    endswith(config_path, ".json") || _check_filter_sections(d, config_path)
+    filters = _parse_filters(d, config_path)
 
     file_pattern = string(get(d, "filePattern", ""))
     folder = string(get(d, "folder", ""))
@@ -186,41 +168,118 @@ function _warn_unknown_options(options::Dict{String,Any})
     nothing
 end
 
+function _filter_table(d, section, config_path)
+    table = get(d, section, Dict())
+    table isa AbstractDict ||
+        throw(ArgumentError("$config_path: [$section] must be a table of variable paths and filters"))
+    table
+end
+
+const _FILTER_SECTIONS = ("filter", "filter_gt", "filter_lt", "filter_eq")
+const _CONFIG_TABLES = ("basic", "grid", "derived", "options", "center", "modis",
+                        "circle", "output", "metadata", _FILTER_SECTIONS...)
+
+function _check_filter_sections(d, config_path)
+    for (key, value) in d
+        key == "filters" && throw(ArgumentError("$config_path: use [filter], not [filters]"))
+        value isa AbstractDict || continue
+        key in _CONFIG_TABLES ||
+            throw(ArgumentError("$config_path: unknown table [$key]; filters belong in [filter]"))
+        # These tables permit extension options; don't silently ignore a nested filter.
+        if key in ("options", "center", "modis", "circle")
+            for name in keys(value)
+                name in (_FILTER_SECTIONS..., "filters", "fitler") &&
+                    throw(ArgumentError("$config_path: [$key.$name] is not a filter section; use top-level [filter]"))
+            end
+        end
+    end
+    nothing
+end
+
+function _parse_filters(d, config_path)
+    filters = FilterRule[]
+    for (variable, expr) in _filter_table(d, "filter", config_path)
+        try
+            push!(filters, _parse_filter_expr(variable, expr))
+        catch e
+            e isa ArgumentError || rethrow()
+            throw(ArgumentError("$config_path: [filter] $(e.msg)"))
+        end
+    end
+    # Legacy JSON tables accept numeric bounds, without string operators.
+    for (section, op) in (("filter_gt", :gt), ("filter_lt", :lt), ("filter_eq", :eq))
+        for (variable, value) in _filter_table(d, section, config_path)
+            try
+                _check_filter_path(variable)
+                push!(filters, FilterRule(variable, op, _parse_filter_number(value)))
+            catch e
+                e isa ArgumentError || rethrow()
+                throw(ArgumentError("$config_path: [$section] $(repr(variable)) = $(repr(value)): $(e.msg)"))
+            end
+        end
+    end
+    filters
+end
+
 const _FILTER_OPERATORS = Dict("<" => :lt, "<=" => :le, ">" => :gt, ">=" => :ge, "==" => :eq)
 const _FILTER_OPERATOR_TEXT = Dict(op => text for (text, op) in _FILTER_OPERATORS)
+const _FILTER_NUMBER = raw"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?"
+const _FILTER_RANGE = Regex(raw"\A(" * _FILTER_NUMBER *
+    raw")\s*(<=?)\s*x\s*(<=?)\s*(" * _FILTER_NUMBER * raw")\z")
+const _FILTER_COMPARISON = Regex(raw"\A(?:x\s*)?(<=?|>=?|==)\s*(" *
+    _FILTER_NUMBER * raw")\z")
+const _FILTER_EQUALITY = Regex(raw"\A" * _FILTER_NUMBER * raw"\z")
+
+function _check_filter_path(variable)
+    # Accept an optional leading slash, but not empty groups or a trailing slash.
+    path = startswith(variable, '/') ? chop(variable; head=1, tail=0) : variable
+    any(isempty ∘ strip, split(path, '/')) &&
+        throw(ArgumentError("expected a NetCDF variable path like \"Metadata/MeasurementMode\""))
+    nothing
+end
+
+function _parse_filter_number(value)
+    number = if value isa AbstractString
+        tryparse(Float64, value)
+    elseif value isa Real && !(value isa Bool)
+        Float64(value)
+    else
+        nothing
+    end
+    number !== nothing && isfinite(number) ||
+        throw(ArgumentError("expected a finite numeric bound"))
+    number
+end
 
 """
     _parse_filter_expr(variable, expr) -> FilterRule
 
-Parse a filter expression string into a `FilterRule`.
-
-Supported formats:
-- `"< 80"` or `"<= 80"` → upper bound
-- `"> 0.5"` or `">= 0.5"` → lower bound
-- `"== 1"` → equality
-- `"1600 <= x < 2200"` → range with independent endpoint inclusion
+Parse a quoted comparison or range, or a numeric equality shorthand. Only the
+literal `x` denotes the value being filtered. This parser never evaluates code.
 """
 function _parse_filter_expr(variable::String, expr)::FilterRule
-    s = strip(string(expr))
-
-    # Range: "1600 < x < 2200" or "1600 <x< 2200"
-    m = match(r"^(-?[\d.eE+\-]+)\s*(<=?)\s*\w+\s*(<=?)\s*(-?[\d.eE+\-]+)$", s)
-    if m !== nothing
-        return FilterRule(variable, :between, _FilterBound(parse(Float64, m[1]), m[2] == "<="),
-                          _FilterBound(parse(Float64, m[4]), m[3] == "<="))
+    try
+        _check_filter_path(variable)
+        if expr isa Real && !(expr isa Bool)
+            return FilterRule(variable, :eq, _parse_filter_number(expr))
+        end
+        expr isa AbstractString ||
+            throw(ArgumentError("expected a quoted comparison or numeric equality"))
+        s = replace(strip(expr), '≤' => "<=", '≥' => ">=", '−' => "-")
+        m = match(_FILTER_RANGE, s)
+        if m !== nothing
+            return FilterRule(variable, :between, _FilterBound(_parse_filter_number(m[1]), m[2] == "<="),
+                              _FilterBound(_parse_filter_number(m[4]), m[3] == "<="))
+        end
+        m = match(_FILTER_COMPARISON, s)
+        if m !== nothing
+            return FilterRule(variable, _FILTER_OPERATORS[m[1]], _parse_filter_number(m[2]))
+        end
+        occursin(_FILTER_EQUALITY, s) &&
+            return FilterRule(variable, :eq, _parse_filter_number(s))
+        throw(ArgumentError("expected a comparison like \"<= 1\" or a range like \"0 <= x < 2\"; use x for the value"))
+    catch e
+        e isa ArgumentError || rethrow()
+        throw(ArgumentError("$(repr(variable)) = $(repr(expr)): $(e.msg)"))
     end
-
-    m = match(r"^(<=?|>=?|==)\s*(-?[\d.eE+\-]+)$", s)
-    if m !== nothing
-        return FilterRule(variable, _FILTER_OPERATORS[m[1]], parse(Float64, m[2]))
-    end
-
-    # Plain number (from TOML integer/float value, not a string) — treat as equality
-    m = match(r"^(-?[\d.eE+\-]+)$", s)
-    if m !== nothing
-        return FilterRule(variable, :eq, parse(Float64, m[1]))
-    end
-
-    error("Cannot parse filter expression for '$variable': \"$expr\"\n" *
-          "Expected <, <=, >, >=, ==, or a range such as \"1600 <= x < 2200\"")
 end

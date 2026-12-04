@@ -191,7 +191,15 @@ function _prepare_l2_observations(fin, config, spec::AbstractGridSpec{T}, method
         ProgressMeter.next!(progress; showvalues=[(:File, filepath), (:N_pixels, 0)])
         return nothing
     end
-    idx = apply_filters(fin, config, lat_bounds, lon_bounds, spec)
+    sounding_dimensions = if isempty(config.filters)
+        nothing
+    elseif _use_radius_l2_geometry(config, method)
+        _non_singleton_dimensions(_nc_variable(fin, config.basic["lat"]))
+    else
+        bounds_var = _nc_variable(fin, config.basic["lat_bnd"])
+        _non_singleton_dimensions(bounds_var; skip=_bounds_vertex_axis(bounds_var))
+    end
+    idx = apply_filters(fin, config, lat_bounds, lon_bounds, spec; sounding_dimensions)
     ProgressMeter.next!(progress; showvalues=[(:File, filepath), (:N_pixels, length(idx))])
     isempty(idx) && return nothing
 
